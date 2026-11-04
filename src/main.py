@@ -8,11 +8,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from contextlib import asynccontextmanager
+import threading
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import logging
 
 from src.core.config import settings
+from src.core.database import warm_db_pool
 from src.services.init_db import init_db
 from src.api.auth import router as auth_router
 from src.api.companies import router as companies_router
@@ -25,7 +27,7 @@ from src.api.dashboard import router as dashboard_router
 from src.api.banks import router as banks_router
 from src.api.series import router as series_router
 from src.api.catalogs import router as catalogs_router
-from src.api.webhooks import router as webhooks_router
+from src.api.webhooks import router as webhooks_router, close_all_sse_streams
 from src.api.reports import router as reports_router
 from src.api.employees import router as employees_router
 from src.api.vehicles import router as vehicles_router
@@ -33,15 +35,20 @@ from src.api.purchases import router as purchases_router
 from src.api.establishments import router as establishments_router
 logger = logging.getLogger("hania_api")
 
+
+def _background_startup():
+    try:
+        warm_db_pool(4)
+    except Exception as e:
+        logger.warning(f"Error calentando pool de BD: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Iniciando aplicación Hania API y sincronizando esquema de base de datos...")
-    try:
-        init_db()
-        logger.info("Base de datos inicializada y sembrada con éxito.")
-    except Exception as e:
-        logger.error(f"Error al inicializar la base de datos: {e}")
+    logger.info("Iniciando aplicación Hania API y calentando pool de conexiones...")
+    threading.Thread(target=_background_startup, daemon=True).start()
     yield
+    close_all_sse_streams()
     logger.info("Finalizando Hania API...")
 
 app = FastAPI(

@@ -29,7 +29,7 @@ def list_products(
             (Product.description.ilike(pattern))
             | (Product.sunat_code.ilike(pattern))
         )
-    return q.order_by(Product.description.asc()).all()
+    return q.order_by(Product.id.asc()).all()
 
 @router.get("/{product_id}", response_model=ProductOut)
 def get_product(

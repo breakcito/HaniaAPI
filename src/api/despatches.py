@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from src.core.datetime_peru import now_peru
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from src.core.database import get_db
 from src.core.deps import get_current_user
@@ -31,7 +31,7 @@ def list_despatches(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    q = db.query(Despatch)
+    q = db.query(Despatch).options(joinedload(Despatch.items))
     if not include_inactive:
         q = q.filter(Despatch.is_active == True)
     if company_id is not None:
@@ -57,7 +57,7 @@ def get_despatch(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    gre = db.query(Despatch).filter(Despatch.id == despatch_id).first()
+    gre = db.query(Despatch).options(joinedload(Despatch.items)).filter(Despatch.id == despatch_id).first()
     if not gre:
         raise HTTPException(status_code=404, detail="Guía de remisión no encontrada")
     return gre
@@ -89,14 +89,14 @@ async def create_despatch(
     series = payload.series.strip().upper()
 
     # 2. Determinar correlativo
+    series_record = db.query(CompanySeries).filter(
+        CompanySeries.company_id == company.id,
+        CompanySeries.document_type == payload.type_code,
+        CompanySeries.series == series,
+    ).first()
     if payload.correlative is not None and payload.correlative > 0:
         correlative = payload.correlative
     else:
-        series_record = db.query(CompanySeries).filter(
-            CompanySeries.company_id == company.id,
-            CompanySeries.document_type == payload.type_code,
-            CompanySeries.series == series,
-        ).first()
         max_corr = db.query(func.max(Despatch.correlative)).filter(
             Despatch.company_id == company.id,
             Despatch.type_code == payload.type_code,
@@ -159,6 +159,7 @@ async def create_despatch(
             )
         ]
 
+    created_items = []
     for it in despatch_items:
         desc = it.description.strip() if it.description else "Mineral en bruto sin procesar"
         gre_item = DespatchItem(
@@ -169,17 +170,12 @@ async def create_despatch(
             quantity=it.quantity,
         )
         db.add(gre_item)
+        created_items.append(gre_item)
+    new_gre.items = created_items
 
     # Actualizar correlativo de la serie
-    series_record = db.query(CompanySeries).filter(
-        CompanySeries.company_id == company.id,
-        CompanySeries.document_type == payload.type_code,
-        CompanySeries.series == series,
-    ).first()
     if series_record:
         series_record.correlative_current = max(series_record.correlative_current, correlative)
-
-    db.commit()
 
     # 5. Enviar a Factos API (con enlace inmediato al PDF)
     try:
@@ -241,7 +237,8 @@ async def create_despatch(
 
     result = await factos_client.send_despatch(factos_payload)
     if result.get("error"):
-        new_gre.status = "rejected"
+        err_code = result.get("status_code", 502)
+        new_gre.status = "error" if err_code >= 500 else "rejected"
         new_gre.sunat_description = result.get("message", "Error al procesar GRE en Factos API")
         db.commit()
         raise_factos_error(result)
@@ -251,9 +248,13 @@ async def create_despatch(
     if factos_id:
         new_gre.facturador_despatch_id = str(factos_id)
         links = desp_data.get("links", {})
-        new_gre.pdf_url = links.get("pdf") or file_urls("despatches", str(factos_id))["pdf_url"]
-        new_gre.xml_url = links.get("xml") or file_urls("despatches", str(factos_id))["xml_url"]
-        new_gre.cdr_url = links.get("cdr") or file_urls("despatches", str(factos_id))["cdr_url"]
+        fallback_urls = file_urls("despatches", str(factos_id))
+        raw_pdf = links.get("pdf") or fallback_urls["pdf_url"]
+        raw_xml = links.get("xml") or fallback_urls["xml_url"]
+        raw_cdr = links.get("cdr") or fallback_urls["cdr_url"]
+        new_gre.pdf_url = raw_pdf.replace("hhttp://", "http://")
+        new_gre.xml_url = raw_xml.replace("hhttp://", "http://")
+        new_gre.cdr_url = raw_cdr.replace("hhttp://", "http://")
 
     if new_gre.status == "pending":
         factos_status = desp_data.get("status", "pending")
@@ -266,8 +267,49 @@ async def create_despatch(
             new_gre.sunat_description = "Guía emitida y encolada para procesamiento en Factos."
 
     db.commit()
-    db.refresh(new_gre)
     return new_gre
+
+@router.post("/{despatch_id}/sync-status", response_model=DespatchOut)
+async def sync_despatch_status(
+    despatch_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Consulta el estado actualizado de la guía de remisión en Factos API."""
+    gre = db.query(Despatch).filter(Despatch.id == despatch_id).first()
+    if not gre:
+        raise HTTPException(status_code=404, detail="Guía de remisión no encontrada")
+
+    if not gre.facturador_despatch_id:
+        return gre
+
+    res = await factos_client.get_despatch(gre.facturador_despatch_id)
+    if res.get("error"):
+        raise HTTPException(status_code=502, detail=res.get("message", "No se pudo consultar el estado en Factos"))
+
+    data = res.get("data", {})
+    if data:
+        factos_status = data.get("status")
+        if factos_status:
+            gre.status = map_status(factos_status)
+        sunat_info = data.get("sunat") or {}
+        if sunat_info.get("code"):
+            gre.sunat_code = str(sunat_info["code"])
+        if sunat_info.get("description"):
+            gre.sunat_description = sunat_info["description"]
+        if sunat_info.get("notes"):
+            gre.sunat_notes = sunat_info["notes"]
+        links = data.get("links") or {}
+        if links.get("pdf"):
+            gre.pdf_url = links["pdf"]
+        if links.get("xml"):
+            gre.xml_url = links["xml"]
+        if links.get("cdr"):
+            gre.cdr_url = links["cdr"]
+        db.commit()
+        db.refresh(gre)
+
+    return gre
 
 @router.post("/{despatch_id}/void", response_model=DespatchOut)
 async def void_despatch(

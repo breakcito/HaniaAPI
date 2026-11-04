@@ -33,8 +33,15 @@ def file_urls(resource: str, factos_id: str) -> Dict[str, str]:
 def raise_factos_error(result: Dict[str, Any]) -> None:
     """Convierte un error de Factos en un HTTP 422/502 legible para el frontend."""
     message = result.get("message") or "Error al procesar en el facturador"
-    errors = result.get("errors") or {}
-    details = [msg for msgs in errors.values() for msg in (msgs if isinstance(msgs, list) else [msgs])]
+    raw_errors = result.get("errors")
+    details = []
+    if isinstance(raw_errors, dict):
+        details = [str(msg) for msgs in raw_errors.values() for msg in (msgs if isinstance(msgs, list) else [msgs])]
+    elif isinstance(raw_errors, list):
+        details = [str(x) for x in raw_errors]
+    elif raw_errors:
+        details = [str(raw_errors)]
+
     if details:
         message = " | ".join(details)
 

@@ -9,6 +9,9 @@ class DespatchItemSchema(BaseModel):
     unit_code: str = "TNE"
     quantity: Decimal = Field(..., gt=0)
 
+    class Config:
+        from_attributes = True
+
 class DespatchCreate(BaseModel):
     company_id: int
     is_test_mode: bool = False

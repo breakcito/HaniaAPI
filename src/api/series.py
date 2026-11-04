@@ -9,6 +9,7 @@ from src.models.user import User
 from src.models.company import Company
 from src.models.series import CompanySeries
 from src.models.document import Document
+from src.models.despatch import Despatch
 from src.schemas.series import (
     CompanySeriesCreate,
     CompanySeriesUpdate,
@@ -20,14 +21,16 @@ router = APIRouter(prefix="/series", tags=["Series y Correlativos"])
 
 @router.get("", response_model=List[CompanySeriesOut])
 def list_series(
-    company_id: int = Query(..., description="ID de la empresa emisora"),
+    company_id: Optional[int] = Query(None, description="ID de la empresa emisora"),
     document_type: Optional[str] = Query(None, description="01, 03, 07, 08, 09, 31"),
     include_inactive: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Lista las series de comprobantes configuradas para una empresa."""
-    q = db.query(CompanySeries).filter(CompanySeries.company_id == company_id)
+    q = db.query(CompanySeries)
+    if company_id is not None:
+        q = q.filter(CompanySeries.company_id == company_id)
     if not include_inactive:
         q = q.filter(CompanySeries.is_active == True)
     if document_type:
@@ -54,12 +57,19 @@ def get_next_correlative(
         CompanySeries.series == clean_series,
     ).first()
 
-    # 2. Verificar el número máximo en la tabla de comprobantes reales
-    max_doc_corr = db.query(func.max(Document.correlative)).filter(
-        Document.company_id == company_id,
-        Document.type_code == document_type,
-        Document.series == clean_series,
-    ).scalar() or 0
+    # 2. Verificar el número máximo en la tabla correspondiente
+    if document_type in ("09", "31"):
+        max_doc_corr = db.query(func.max(Despatch.correlative)).filter(
+            Despatch.company_id == company_id,
+            Despatch.type_code == document_type,
+            Despatch.series == clean_series,
+        ).scalar() or 0
+    else:
+        max_doc_corr = db.query(func.max(Document.correlative)).filter(
+            Document.company_id == company_id,
+            Document.type_code == document_type,
+            Document.series == clean_series,
+        ).scalar() or 0
 
     base_corr = series_record.correlative_current if series_record else 0
     next_corr = max(base_corr, max_doc_corr) + 1

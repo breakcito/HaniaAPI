@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from src.core.datetime_peru import now_peru
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from src.core.config import settings
 from src.core.database import get_db
@@ -45,7 +45,7 @@ def list_documents(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    q = db.query(Document)
+    q = db.query(Document).options(joinedload(Document.items))
     if not include_inactive:
         q = q.filter(Document.is_active == True)
     if company_id is not None:
@@ -124,7 +124,7 @@ def get_document(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    doc = db.query(Document).filter(Document.id == document_id).first()
+    doc = db.query(Document).options(joinedload(Document.items)).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Comprobante no encontrado")
     return doc
@@ -142,14 +142,14 @@ async def create_document(
     series = payload.series.strip().upper()
     
     # 1. Determinar o auto-calcular el siguiente correlativo
+    series_record = db.query(CompanySeries).filter(
+        CompanySeries.company_id == company.id,
+        CompanySeries.document_type == payload.type_code,
+        CompanySeries.series == series,
+    ).first()
     if payload.correlative is not None and payload.correlative > 0:
         correlative = payload.correlative
     else:
-        series_record = db.query(CompanySeries).filter(
-            CompanySeries.company_id == company.id,
-            CompanySeries.document_type == payload.type_code,
-            CompanySeries.series == series,
-        ).first()
         max_corr = db.query(func.max(Document.correlative)).filter(
             Document.company_id == company.id,
             Document.type_code == payload.type_code,
@@ -158,57 +158,39 @@ async def create_document(
         base_corr = series_record.correlative_current if series_record else 0
         correlative = max(base_corr, max_corr) + 1
 
-    # 2. Calcular totales a partir de los ítems
+    # 2. Calcular totales a partir de los ítems (sin auto-guardar en catálogo de productos)
     total_taxable = Decimal("0.00")
     total_igv = Decimal("0.00")
     total_doc = Decimal("0.00")
 
-    items_to_create = []
+    items_to_create = list(payload.items)
     for it in payload.items:
         total_taxable += it.unit_value * it.quantity
         total_igv += it.igv_amount
         total_doc += it.total
-        items_to_create.append(it)
-
-        # Auto-guardar producto no registrado en el catálogo
-        item_desc = it.description.strip()
-        existing_prod = db.query(Product).filter(
-            Product.description == item_desc,
-            Product.is_active == True,
-        ).first()
-        if not existing_prod:
-            new_prod = Product(
-                description=item_desc,
-                unit_code=it.unit_code or "TNE",
-                unit_value=it.unit_value,
-                unit_price=it.unit_price,
-                currency=payload.currency,
-                igv_type=it.igv_type or "10",
-                is_active=True,
-            )
-            db.add(new_prod)
 
     # 3. Guardar/actualizar cliente en la libreta si no existía (directorio corporativo)
-    existing_client = db.query(Client).filter(
+    existing_client = db.query(Client.id).filter(
         Client.doc_number == payload.client.doc_number.strip(),
     ).first()
     if not existing_client:
-        new_client = Client(
-            doc_type=payload.client.doc_type,
-            doc_number=payload.client.doc_number.strip(),
-            name=payload.client.name.strip(),
-            address=payload.client.address,
-            email=payload.client.email,
+        db.add(
+            Client(
+                doc_type=payload.client.doc_type,
+                doc_number=payload.client.doc_number.strip(),
+                name=payload.client.name.strip(),
+                address=payload.client.address,
+                email=payload.client.email,
+            )
         )
-        db.add(new_client)
 
     # 4. Autocompletar observaciones en Factura si no fueron especificadas
     observations = payload.observations
     if payload.type_code == "01" and (not observations or not observations.strip()):
         observations = DEFAULT_INVOICE_OBSERVATION
 
-    # 5. Obtener cuentas bancarias de la empresa emisora para pie_pagina
-    bank_accounts = db.query(BankAccount).filter(
+    # 5. Obtener cuentas bancarias de la empresa emisora para pie_pagina (con eager loading del banco)
+    bank_accounts = db.query(BankAccount).options(joinedload(BankAccount.bank)).filter(
         BankAccount.company_id == company.id,
         BankAccount.is_active == True,
         BankAccount.deleted_at.is_(None)
@@ -217,7 +199,7 @@ async def create_document(
         {
             "banco": ba.bank.name if ba.bank else "Banco",
             "numero_cuenta": ba.account_number,
-            "cci": ba.cci or "",
+            "cci": ba.cci_number or "",
             "moneda": ba.currency,
         }
         for ba in bank_accounts
@@ -226,11 +208,27 @@ async def create_document(
     if cuentas_bancarias_list and "cuentas_bancarias" not in pie_pagina_data:
         pie_pagina_data["cuentas_bancarias"] = cuentas_bancarias_list
 
-    # 6. Manejo de Anticipos
+    # 6. Manejo de Anticipos y deducción sobre base imponible / IGV / total
     is_advance = payload.is_advance
+    has_deductions = bool(payload.applied_advances)
+
+    if payload.applied_advances:
+        adv_total_sum = sum((adv.amount for adv in payload.applied_advances), Decimal("0.00"))
+        if total_igv > Decimal("0.00"):
+            adv_base_sum = (adv_total_sum / Decimal("1.18")).quantize(Decimal("0.01"))
+            adv_igv_sum = adv_total_sum - adv_base_sum
+        else:
+            adv_base_sum = adv_total_sum
+            adv_igv_sum = Decimal("0.00")
+
+        # Si el frontend envió los ítems por su valor bruto sin descontar el anticipo en total_doc, descontamos aquí:
+        if total_doc >= adv_total_sum:
+            total_taxable = max(Decimal("0.00"), total_taxable - adv_base_sum)
+            total_igv = max(Decimal("0.00"), total_igv - adv_igv_sum)
+            total_doc = max(Decimal("0.00"), total_doc - adv_total_sum)
+
     advance_total = total_doc if is_advance else Decimal("0.00")
     advance_balance = total_doc if is_advance else Decimal("0.00")
-    has_deductions = bool(payload.applied_advances)
 
     now_pe = now_peru()
     new_doc = Document(
@@ -273,6 +271,7 @@ async def create_document(
     db.add(new_doc)
     db.flush()
 
+    created_items = []
     for it in items_to_create:
         doc_item = DocumentItem(
             document_id=new_doc.id,
@@ -287,6 +286,8 @@ async def create_document(
             total=it.total,
         )
         db.add(doc_item)
+        created_items.append(doc_item)
+    new_doc.items = created_items
 
     # 7. Registrar deducción de anticipos en Hania
     applied_advances_for_factos = []
@@ -349,16 +350,9 @@ async def create_document(
                         orig_adv.advance_balance += pa.amount
                 pa.is_reversed = True
 
-    # Actualizar correlativo registrado de la serie
-    series_record = db.query(CompanySeries).filter(
-        CompanySeries.company_id == company.id,
-        CompanySeries.document_type == payload.type_code,
-        CompanySeries.series == series,
-    ).first()
+    # Actualizar correlativo registrado de la serie (reutilizando series_record)
     if series_record:
         series_record.correlative_current = max(series_record.correlative_current, correlative)
-
-    db.commit()
 
     # 9. Enviar a Factos API (con enlace inmediato al PDF)
     try:
@@ -425,8 +419,9 @@ async def create_document(
 
     result = await factos_client.send_document(factos_payload)
     if result.get("error"):
-        new_doc.status = "rejected"
-        new_doc.sunat_description = result.get("message", "Error al procesar con Factos API")
+        err_code = result.get("status_code", 502)
+        new_doc.status = "error" if err_code >= 500 else "rejected"
+        new_doc.sunat_description = result.get("message", "Error de comunicación o validación con Factos API")
         db.commit()
         raise_factos_error(result)
 
@@ -436,9 +431,13 @@ async def create_document(
         new_doc.facturador_document_id = str(factos_id)
         # Tomar links inmediatos devueltos por Factos
         links = doc_data.get("links", {})
-        new_doc.pdf_url = links.get("pdf") or file_urls("documents", str(factos_id))["pdf_url"]
-        new_doc.xml_url = links.get("xml") or file_urls("documents", str(factos_id))["xml_url"]
-        new_doc.cdr_url = links.get("cdr") or file_urls("documents", str(factos_id))["cdr_url"]
+        fallback_urls = file_urls("documents", str(factos_id))
+        raw_pdf = links.get("pdf") or fallback_urls["pdf_url"]
+        raw_xml = links.get("xml") or fallback_urls["xml_url"]
+        raw_cdr = links.get("cdr") or fallback_urls["cdr_url"]
+        new_doc.pdf_url = raw_pdf.replace("hhttp://", "http://")
+        new_doc.xml_url = raw_xml.replace("hhttp://", "http://")
+        new_doc.cdr_url = raw_cdr.replace("hhttp://", "http://")
 
     if new_doc.status == "pending":
         factos_status = doc_data.get("status", "pending")
@@ -451,8 +450,49 @@ async def create_document(
             new_doc.sunat_description = "Comprobante emitido y encolado para procesamiento en Factos."
 
     db.commit()
-    db.refresh(new_doc)
     return new_doc
+
+@router.post("/{document_id}/sync-status", response_model=DocumentOut)
+async def sync_document_status(
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Consulta el estado actualizado del comprobante directamente en Factos API."""
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Comprobante no encontrado")
+
+    if not doc.facturador_document_id:
+        return doc
+
+    res = await factos_client.get_document(doc.facturador_document_id)
+    if res.get("error"):
+        raise HTTPException(status_code=502, detail=res.get("message", "No se pudo consultar el estado en Factos"))
+
+    data = res.get("data", {})
+    if data:
+        factos_status = data.get("status")
+        if factos_status:
+            doc.status = map_status(factos_status)
+        sunat_info = data.get("sunat") or {}
+        if data.get("sunat_code") or sunat_info.get("code"):
+            doc.sunat_code = str(data.get("sunat_code") or sunat_info.get("code"))
+        if data.get("sunat_description") or sunat_info.get("description"):
+            doc.sunat_description = data.get("sunat_description") or sunat_info.get("description")
+        if data.get("sunat_notes") or sunat_info.get("notes"):
+            doc.sunat_notes = data.get("sunat_notes") or sunat_info.get("notes")
+        links = data.get("links") or {}
+        if links.get("pdf"):
+            doc.pdf_url = links["pdf"]
+        if links.get("xml"):
+            doc.xml_url = links["xml"]
+        if links.get("cdr"):
+            doc.cdr_url = links["cdr"]
+        db.commit()
+        db.refresh(doc)
+
+    return doc
 
 @router.post("/{document_id}/void", response_model=DocumentOut)
 async def void_document(

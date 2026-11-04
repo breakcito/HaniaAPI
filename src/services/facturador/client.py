@@ -26,6 +26,15 @@ class FacturadorClient:
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
         self.base_url = (base_url or settings.API_FACTURADOR_URL).rstrip("/")
         self.api_key = api_key or settings.API_KEY_FACTURADOR
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=30.0,
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+        return self._client
 
     def _get_headers(self, is_multipart: bool = False) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -56,51 +65,52 @@ class FacturadorClient:
         if not is_multipart and json_data is not None:
             content = json.dumps(json_data, default=_json_default).encode("utf-8")
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            try:
-                response = await client.request(
-                    method=method,
-                    url=url,
-                    content=content,
-                    data=form_data if is_multipart else None,
-                    files=files,
-                    params=params,
-                    headers=headers,
+        client = self._get_client()
+        try:
+            response = await client.request(
+                method=method,
+                url=url,
+                content=content,
+                data=form_data if is_multipart else None,
+                files=files,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+
+            content_type = response.headers.get("content-type", "")
+            if "application/json" in content_type:
+                data = response.json()
+            else:
+                data = {"text": response.text}
+
+            if response.status_code in (200, 201, 202):
+                return data
+            else:
+                logger.warning(
+                    f"Facturador API error [{response.status_code}] on {method} {url}: {response.text}"
                 )
-
-                content_type = response.headers.get("content-type", "")
-                if "application/json" in content_type:
-                    data = response.json()
-                else:
-                    data = {"text": response.text}
-
-                if response.status_code in (200, 201, 202):
-                    return data
-                else:
-                    logger.warning(
-                        f"Facturador API error [{response.status_code}] on {method} {url}: {response.text}"
-                    )
-                    return {
-                        "error": True,
-                        "status_code": response.status_code,
-                        "message": data.get("message", "Error al procesar en el Facturador"),
-                        "errors": data.get("errors", None),
-                        "raw": data,
-                    }
-            except httpx.RequestError as exc:
-                logger.exception(f"Error de red o timeout conectando con el facturador: {exc}")
                 return {
                     "error": True,
-                    "status_code": 503,
-                    "message": f"No se pudo conectar con el servicio de facturación: {str(exc)}",
+                    "status_code": response.status_code,
+                    "message": data.get("message", "Error al procesar en el Facturador"),
+                    "errors": data.get("errors", None),
+                    "raw": data,
                 }
-            except Exception as exc:
-                logger.exception(f"Error inesperado al invocar el facturador: {exc}")
-                return {
-                    "error": True,
-                    "status_code": 500,
-                    "message": f"Error interno en gateway de facturación: {str(exc)}",
-                }
+        except httpx.RequestError as exc:
+            logger.exception(f"Error de red o timeout conectando con el facturador: {exc}")
+            return {
+                "error": True,
+                "status_code": 503,
+                "message": f"No se pudo conectar con el servicio de facturación: {str(exc)}",
+            }
+        except Exception as exc:
+            logger.exception(f"Error inesperado al invocar el facturador: {exc}")
+            return {
+                "error": True,
+                "status_code": 500,
+                "message": f"Error interno en gateway de facturación: {str(exc)}",
+            }
 
     # ==========================================
     # Servicios Auxiliares (RUC, DNI, Tipo Cambio)

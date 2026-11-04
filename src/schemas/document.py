@@ -14,6 +14,9 @@ class DocumentItemSchema(BaseModel):
     igv_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
     total: Decimal = Field(..., ge=0)
 
+    class Config:
+        from_attributes = True
+
 class InstallmentSchema(BaseModel):
     due_date: str # YYYY-MM-DD
     amount: Decimal = Field(..., gt=0)
@@ -110,6 +113,10 @@ class DocumentOut(BaseModel):
     payment_method: str
     installments: Optional[List[Dict[str, Any]]] = None
     detraction: Optional[Dict[str, Any]] = None
+    prepayments: Optional[List[Dict[str, Any]]] = None
+    related_documents: Optional[List[Dict[str, Any]]] = None
+    note_data: Optional[Dict[str, Any]] = None
+    items: Optional[List[DocumentItemSchema]] = None
     
     observations: Optional[str] = None
     pie_pagina: Optional[Dict[str, Any]] = None

@@ -1,7 +1,7 @@
 from typing import List, Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from src.core.database import get_db
 from src.core.deps import get_current_user
 from src.models.user import User
@@ -37,7 +37,7 @@ def list_bank_accounts(
     current_user: User = Depends(get_current_user),
 ):
     """Lista las cuentas bancarias de la empresa (detracciones, cuentas corrientes, etc.)."""
-    q = db.query(BankAccount)
+    q = db.query(BankAccount).options(joinedload(BankAccount.bank))
     if not include_inactive:
         q = q.filter(BankAccount.is_active == True)
     if company_id is not None:

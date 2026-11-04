@@ -35,13 +35,21 @@ async def _ensure_webhook(factos_company: Dict[str, Any]) -> None:
         await facturador_gateway.update_company(str(factos_company["id"]), fields)
 
 
+_CACHED_TEST_COMPANY_ID: Optional[str] = None
+
+
 async def get_test_company_id() -> str:
     """Devuelve (creándola si hace falta) la empresa de prueba SUNAT Beta en Factos."""
+    global _CACHED_TEST_COMPANY_ID
+    if _CACHED_TEST_COMPANY_ID:
+        return _CACHED_TEST_COMPANY_ID
+
     res = await facturador_gateway.create_test_company()
     if res.get("error") or not res.get("data"):
         raise FactosLinkError(f"No se pudo obtener la empresa de prueba en Factos: {res.get('message')}")
     await _ensure_webhook(res["data"])
-    return str(res["data"]["id"])
+    _CACHED_TEST_COMPANY_ID = str(res["data"]["id"])
+    return _CACHED_TEST_COMPANY_ID
 
 
 async def find_company_by_ruc(ruc: str) -> Optional[Dict[str, Any]]:
@@ -74,6 +82,8 @@ async def try_auto_link(db: Session, company: Company) -> Optional[str]:
 async def resolve_factos_company_id(db: Session, company: Company, is_test_mode: bool) -> str:
     """Determina con qué empresa de Factos se debe emitir el comprobante/guía."""
     if is_test_mode:
+        if not company.is_production and company.facturador_company_id:
+            return company.facturador_company_id
         return await get_test_company_id()
 
     factos_id = await try_auto_link(db, company)
