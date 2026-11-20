@@ -184,15 +184,15 @@ async def create_document(
             )
         )
 
-    # 4. Autocompletar observaciones en Factura si no fueron especificadas
-    observations = payload.observations
-    if payload.type_code == "01" and (not observations or not observations.strip()):
-        observations = DEFAULT_INVOICE_OBSERVATION
+    # 4. Respetar exactamente las observaciones enviadas por el usuario (sin autocompletar forzado)
+    observations = payload.observations.strip() if payload.observations and payload.observations.strip() else None
+    purchase_order = payload.purchase_order.strip() if payload.purchase_order and payload.purchase_order.strip() else None
 
-    # 5. Obtener cuentas bancarias de la empresa emisora para pie_pagina (con eager loading del banco)
+    # 5. Obtener cuentas bancarias visibles en PDF de la empresa emisora para pie_pagina (con eager loading del banco)
     bank_accounts = db.query(BankAccount).options(joinedload(BankAccount.bank)).filter(
         BankAccount.company_id == company.id,
         BankAccount.is_active == True,
+        BankAccount.show_in_pdf == True,
         BankAccount.deleted_at.is_(None)
     ).all()
     cuentas_bancarias_list = [
@@ -243,13 +243,14 @@ async def create_document(
         due_date=payload.due_date,
         currency=payload.currency,
         payment_method=payload.payment_method,
-        installments=[i.model_dump() for i in payload.installments] if payload.installments else None,
-        detraction=payload.detraction.model_dump() if payload.detraction else None,
+        installments=[i.model_dump(mode="json") for i in payload.installments] if payload.installments else None,
+        detraction=payload.detraction.model_dump(mode="json") if payload.detraction else None,
         retention=payload.retention,
         prepayments=payload.prepayments,
         related_documents=payload.related_documents,
         note_data=payload.note.model_dump() if payload.note else None,
         observations=observations,
+        purchase_order=purchase_order,
         pie_pagina=pie_pagina_data,
         is_advance=is_advance,
         advance_total=advance_total,
@@ -373,11 +374,13 @@ async def create_document(
         "due_date": str(payload.due_date) if payload.due_date else None,
         "currency": payload.currency,
         "payment_method": payload.payment_method.lower(),
-        "installments": [i.model_dump() for i in payload.installments] if payload.installments else None,
-        "detraction": payload.detraction.model_dump() if payload.detraction else None,
+        "installments": [i.model_dump(mode="json") for i in payload.installments] if payload.installments else None,
+        "detraction": payload.detraction.model_dump(mode="json") if payload.detraction else None,
         "retention": payload.retention,
         "prepayments": payload.prepayments,
         "related_documents": payload.related_documents,
+        "purchase_order": purchase_order,
+        "plate_number": payload.plate_number,
         "observations": observations,
         "pie_pagina": pie_pagina_data,
         "is_advance": is_advance,

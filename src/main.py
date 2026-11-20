@@ -33,6 +33,8 @@ from src.api.employees import router as employees_router
 from src.api.vehicles import router as vehicles_router
 from src.api.purchases import router as purchases_router
 from src.api.establishments import router as establishments_router
+from src.api.recipients import router as recipients_router
+from src.api.mills import router as mills_router
 logger = logging.getLogger("hania_api")
 
 
@@ -85,6 +87,8 @@ app.include_router(employees_router, prefix="/api")
 app.include_router(vehicles_router, prefix="/api")
 app.include_router(purchases_router, prefix="/api")
 app.include_router(establishments_router, prefix="/api")
+app.include_router(recipients_router, prefix="/api")
+app.include_router(mills_router, prefix="/api")
 
 @app.get("/health")
 @app.get("/api/health")

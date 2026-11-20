@@ -18,15 +18,18 @@ class DocumentItemSchema(BaseModel):
         from_attributes = True
 
 class InstallmentSchema(BaseModel):
+    number: Optional[int] = None
     due_date: str # YYYY-MM-DD
     amount: Decimal = Field(..., gt=0)
 
 class DetractionSchema(BaseModel):
-    payment_method_code: str = "001" # 001 = Depósito en cuenta Banco de la Nación
+    payment_method_code: str = "003" # 003 = Transferencia de fondos, 001 = Depósito en cuenta
     bank_account: str # Cuenta corriente detracciones BN
-    service_code: str = "023" # 023 = Minerales no metálicos / carbón, o 034 = Minerales metálicos
+    service_code: str = "034" # 034 = Minerales metálicos no auríferos, 027 = Transporte de carga
     percent: Decimal = Field(default=Decimal("10.00"), ge=0)
-    amount: Decimal = Field(..., gt=0)
+    amount: Decimal = Field(..., gt=0) # Monto en PEN para SUNAT
+    amount_usd: Optional[Decimal] = None # Monto referencial en USD cuando el comprobante es en dólares
+    exchange_rate: Optional[Decimal] = None # Tipo de cambio venta SUNAT usado para conversión
 
 class NoteDataSchema(BaseModel):
     affected_type: str # 01=Factura, 03=Boleta
@@ -36,6 +39,7 @@ class NoteDataSchema(BaseModel):
     reason: str
     dice: Optional[str] = None
     debe_decir: Optional[str] = None
+    new_invoice_number: Optional[str] = None
 
 class ClientDataSchema(BaseModel):
     doc_type: str # 6=RUC, 1=DNI, 4=CE, 7=Pasaporte, 0=Sin doc
@@ -77,12 +81,12 @@ class DocumentCreate(BaseModel):
     related_documents: Optional[List[Dict[str, Any]]] = None
     
     observations: Optional[str] = None
+    purchase_order: Optional[str] = None
     pie_pagina: Optional[Dict[str, Any]] = None
     is_advance: bool = False
     applied_advances: Optional[List[AppliedAdvanceInput]] = None
     
     note: Optional[NoteDataSchema] = None # Para notas de crédito / débito
-    purchase_order: Optional[str] = None
     plate_number: Optional[str] = None
     
     # Responsable de la venta / Vendedor
@@ -119,6 +123,7 @@ class DocumentOut(BaseModel):
     items: Optional[List[DocumentItemSchema]] = None
     
     observations: Optional[str] = None
+    purchase_order: Optional[str] = None
     pie_pagina: Optional[Dict[str, Any]] = None
     is_advance: bool = False
     advance_total: Decimal = Decimal("0.00")

@@ -14,6 +14,16 @@ class EstablishmentCreate(BaseModel):
     district: Optional[str] = None
     is_primary: bool = False
 
+class EstablishmentUpdate(BaseModel):
+    code: Optional[str] = None
+    description: Optional[str] = None
+    address: Optional[str] = None
+    ubigeo: Optional[str] = Field(None, min_length=6, max_length=6)
+    department: Optional[str] = None
+    province: Optional[str] = None
+    district: Optional[str] = None
+    is_primary: Optional[bool] = None
+
 class EstablishmentOut(BaseModel):
     id: int
     entity_type: str

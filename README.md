@@ -8,7 +8,7 @@ Powershell: .\.venv\Scripts\Activate.ps1
 CMD: .\.venv\Scripts\activate.bat
 
 # Ejecutar proyecto
-fastapi dev src/main.py
+fastapi dev src/main.py --port 8080
 
 # Instalar dependencias del proyecto
 pip install -r requirements.txt

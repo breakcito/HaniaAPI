@@ -7,7 +7,7 @@ from src.core.datetime_peru import now_peru
 from src.core.deps import get_current_user
 from src.models.user import User
 from src.models.establishment import Establishment
-from src.schemas.establishment import EstablishmentCreate, EstablishmentOut
+from src.schemas.establishment import EstablishmentCreate, EstablishmentUpdate, EstablishmentOut
 
 router = APIRouter(prefix="/establishments", tags=["Establecimientos y Locales Anexos"])
 
@@ -67,6 +67,37 @@ def create_establishment(
         is_active=True,
     )
     db.add(est)
+    db.commit()
+    db.refresh(est)
+    return est
+
+@router.put("/{establishment_id}", response_model=EstablishmentOut)
+def update_establishment(
+    establishment_id: int,
+    payload: EstablishmentUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    est = db.query(Establishment).filter(Establishment.id == establishment_id).first()
+    if not est:
+        raise HTTPException(status_code=404, detail="Establecimiento no encontrado")
+
+    update_data = payload.model_dump(exclude_unset=True)
+    if update_data.get("is_primary"):
+        db.query(Establishment).filter(
+            Establishment.entity_type == est.entity_type,
+            Establishment.entity_id == est.entity_id,
+            Establishment.id != est.id,
+            Establishment.is_primary == True,
+        ).update({"is_primary": False})
+
+    for field in ("code", "description", "address", "ubigeo", "department", "province", "district"):
+        if field in update_data and isinstance(update_data[field], str):
+            update_data[field] = update_data[field].strip()
+
+    for key, value in update_data.items():
+        setattr(est, key, value)
+
     db.commit()
     db.refresh(est)
     return est

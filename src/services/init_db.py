@@ -51,6 +51,7 @@ def _sync_schema_columns():
             ("seller_name", "VARCHAR(100) NULL"),
             ("employee_id", "INT NULL"),
             ("observations", "TEXT NULL"),
+            ("purchase_order", "VARCHAR(50) NULL"),
             ("pie_pagina", "JSON NULL"),
             ("is_advance", "TINYINT(1) NOT NULL DEFAULT 0"),
             ("advance_total", "DECIMAL(14, 2) NOT NULL DEFAULT 0.00"),

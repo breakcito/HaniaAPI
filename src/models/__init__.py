@@ -12,6 +12,8 @@ from src.models.vehicle import Vehicle
 from src.models.applied_advance import AppliedAdvance
 from src.models.purchase import PurchaseDocument
 from src.models.establishment import Establishment
+from src.models.recipient import Recipient
+from src.models.mill import Mill
 
 __all__ = [
     "User",
@@ -31,4 +33,6 @@ __all__ = [
     "AppliedAdvance",
     "PurchaseDocument",
     "Establishment",
+    "Recipient",
+    "Mill",
 ]

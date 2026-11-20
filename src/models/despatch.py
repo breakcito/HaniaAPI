@@ -30,7 +30,7 @@ class Despatch(Base):
     transfer_reason = Column(String(5), default="01", nullable=False)
     transfer_description = Column(String(255), nullable=True)
 
-    total_weight = Column(Numeric(14, 4), nullable=False)
+    total_weight = Column(Numeric(18, 6), default=0.000000, nullable=False)
     weight_unit = Column(String(5), default="TNE", nullable=False) # TNE o KGM
     packages_count = Column(Integer, default=1, nullable=False)
 
@@ -84,6 +84,6 @@ class DespatchItem(Base):
     internal_code = Column(String(50), nullable=True)
     description = Column(String(500), nullable=False)
     unit_code = Column(String(5), default="TNE", nullable=False)
-    quantity = Column(Numeric(14, 4), default=1.0000, nullable=False)
+    quantity = Column(Numeric(18, 6), default=0.000000, nullable=False)
 
     despatch = relationship("Despatch", back_populates="items")
