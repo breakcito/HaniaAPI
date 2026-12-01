@@ -1,8 +1,20 @@
 from datetime import datetime, date
 from src.core.datetime_peru import now_peru
-from sqlalchemy import Column, Integer, String, Boolean, Numeric, Date, DateTime, Text, JSON, ForeignKey
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    Boolean,
+    Numeric,
+    Date,
+    DateTime,
+    Text,
+    JSON,
+    ForeignKey,
+)
 from sqlalchemy.orm import relationship
 from src.core.database import Base
+
 
 class Despatch(Base):
     __tablename__ = "despatches"
@@ -31,29 +43,37 @@ class Despatch(Base):
     transfer_description = Column(String(255), nullable=True)
 
     total_weight = Column(Numeric(18, 6), default=0.000000, nullable=False)
-    weight_unit = Column(String(5), default="TNE", nullable=False) # TNE o KGM
+    weight_unit = Column(String(5), default="TNE", nullable=False)  # TNE o KGM
     packages_count = Column(Integer, default=1, nullable=False)
 
     # Destinatario
-    recipient = Column(JSON, nullable=False) # {doc_type, doc_number, name, address, email}
+    recipient = Column(
+        JSON, nullable=False
+    )  # {doc_type, doc_number, name, address, email}
 
     # Puntos de partida y llegada
-    origin = Column(JSON, nullable=False) # {ubigeo, address}
-    destination = Column(JSON, nullable=False) # {ubigeo, address}
+    origin = Column(JSON, nullable=False)  # {ubigeo, address}
+    destination = Column(JSON, nullable=False)  # {ubigeo, address}
 
     # Transporte público
-    carrier = Column(JSON, nullable=True) # {doc_type, doc_number, name, mtc}
+    carrier = Column(JSON, nullable=True)  # {doc_type, doc_number, name, mtc}
 
     # Transporte privado
-    driver = Column(JSON, nullable=True) # {doc_type, doc_number, name, license}
-    vehicle = Column(JSON, nullable=True) # {plate, secondary_plate} (contrato Factos)
-    vehicle_certificate = Column(String(100), nullable=True) # TUCE o Certificado Vehicular
-    company_logo = Column(Text, nullable=True) # Snapshot base64 del logo de la empresa al momento de emitir
+    driver = Column(JSON, nullable=True)  # {doc_type, doc_number, name, license}
+    vehicle = Column(
+        JSON, nullable=True
+    )  # {plate, secondary_plate} (contrato Haniafacs)
+    vehicle_certificate = Column(
+        String(100), nullable=True
+    )  # TUCE o Certificado Vehicular
+    company_logo = Column(
+        Text, nullable=True
+    )  # Snapshot base64 del logo de la empresa al momento de emitir
     observations = Column(Text, nullable=True)
     is_referential_weight = Column(Boolean, default=False, nullable=False)
-    related_documents = Column(JSON, nullable=True) # Facturas de compras asociadas
+    related_documents = Column(JSON, nullable=True)  # Facturas de compras asociadas
 
-    # Estado SUNAT / Factos: pending, accepted, rejected, voided
+    # Estado SUNAT / Haniafacs: pending, accepted, rejected, voided
     status = Column(String(20), default="pending", nullable=False, index=True)
     sunat_code = Column(String(10), nullable=True)
     sunat_description = Column(Text, nullable=True)
@@ -71,17 +91,25 @@ class Despatch(Base):
     deleted_at = Column(DateTime, nullable=True)
 
     company = relationship("Company", back_populates="despatches")
-    items = relationship("DespatchItem", back_populates="despatch", cascade="all, delete-orphan")
+    items = relationship(
+        "DespatchItem", back_populates="despatch", cascade="all, delete-orphan"
+    )
 
     @property
     def despatch_number(self) -> str:
         return f"{self.series}-{str(self.correlative).zfill(8)}"
 
+
 class DespatchItem(Base):
     __tablename__ = "despatch_items"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    despatch_id = Column(Integer, ForeignKey("despatches.id", ondelete="CASCADE"), nullable=False, index=True)
+    despatch_id = Column(
+        Integer,
+        ForeignKey("despatches.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     internal_code = Column(String(50), nullable=True)
     description = Column(String(500), nullable=False)
     unit_code = Column(String(5), default="TNE", nullable=False)

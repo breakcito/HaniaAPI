@@ -1,4 +1,4 @@
-"""Cliente HTTP desacoplado para integración con Factos API (Facturador Electrónico SUNAT).
+"""Cliente HTTP desacoplado para integración con Haniafacs API (Facturador Electrónico SUNAT).
 
 Este cliente puede ser extraído e incorporado directamente en cualquier POS, ERP
 o microservicio con solo configurar la URL base y la API Key.
@@ -15,12 +15,14 @@ import json
 from decimal import Decimal
 from datetime import date, datetime
 
+
 def _json_default(o):
     if isinstance(o, Decimal):
         return float(o)
     if isinstance(o, (date, datetime)):
         return o.isoformat()
     return str(o)
+
 
 class FacturadorClient:
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
@@ -93,12 +95,16 @@ class FacturadorClient:
                 return {
                     "error": True,
                     "status_code": response.status_code,
-                    "message": data.get("message", "Error al procesar en el Facturador"),
+                    "message": data.get(
+                        "message", "Error al procesar en el Facturador"
+                    ),
                     "errors": data.get("errors", None),
                     "raw": data,
                 }
         except httpx.RequestError as exc:
-            logger.exception(f"Error de red o timeout conectando con el facturador: {exc}")
+            logger.exception(
+                f"Error de red o timeout conectando con el facturador: {exc}"
+            )
             return {
                 "error": True,
                 "status_code": 503,
@@ -131,16 +137,22 @@ class FacturadorClient:
         """Alias para query_dni."""
         return await self.query_dni(dni)
 
-    async def query_exchange_rate(self, date: Optional[str] = None, source: Optional[str] = "sunat") -> Dict[str, Any]:
+    async def query_exchange_rate(
+        self, date: Optional[str] = None, source: Optional[str] = "sunat"
+    ) -> Dict[str, Any]:
         """Consulta el tipo de cambio oficial (compra/venta) publicado por SBS o SUNAT."""
         params: Dict[str, Any] = {}
         if date:
             params["date"] = date
         if source:
             params["source"] = source.lower()
-        return await self.request("GET", "services/exchange-rate", params=params or None)
+        return await self.request(
+            "GET", "services/exchange-rate", params=params or None
+        )
 
-    async def get_exchange_rate(self, date: Optional[str] = None, source: Optional[str] = "sunat") -> Dict[str, Any]:
+    async def get_exchange_rate(
+        self, date: Optional[str] = None, source: Optional[str] = "sunat"
+    ) -> Dict[str, Any]:
         """Alias para query_exchange_rate."""
         return await self.query_exchange_rate(date=date, source=source)
 
@@ -167,12 +179,21 @@ class FacturadorClient:
         self, data: Dict[str, Any], certificate: bytes, filename: str
     ) -> Dict[str, Any]:
         """Crea una empresa en el Facturador subiendo su certificado digital (.pfx/.p12/.pem)."""
-        form = {k: ("1" if v is True else "0" if v is False else str(v)) for k, v in data.items() if v is not None}
+        form = {
+            k: ("1" if v is True else "0" if v is False else str(v))
+            for k, v in data.items()
+            if v is not None
+        }
         return await self.request(
-            "POST", "companies", form_data=form, files={"certificate": (filename, certificate)}
+            "POST",
+            "companies",
+            form_data=form,
+            files={"certificate": (filename, certificate)},
         )
 
-    async def update_company(self, company_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    async def update_company(
+        self, company_id: str, data: Dict[str, Any]
+    ) -> Dict[str, Any]:
         """Actualiza los datos de la empresa emisora en el Facturador (razón social, nombre comercial, dirección, ubigeo, credenciales SOL, webhook, etc.)."""
         return await self.request("PUT", f"companies/{company_id}", json_data=data)
 
@@ -180,7 +201,9 @@ class FacturadorClient:
         """Elimina una empresa en el Facturador."""
         return await self.request("DELETE", f"companies/{company_id}")
 
-    async def update_company_webhook(self, company_id: str, webhook_url: str, webhook_secret: Optional[str] = None) -> Dict[str, Any]:
+    async def update_company_webhook(
+        self, company_id: str, webhook_url: str, webhook_secret: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Configura la URL de recepción de webhooks de la empresa en el Facturador."""
         payload: Dict[str, Any] = {"webhook_url": webhook_url}
         if webhook_secret:
@@ -200,7 +223,9 @@ class FacturadorClient:
 
     async def void_document(self, document_id: str, reason: str) -> Dict[str, Any]:
         """Solicita la anulación o comunicación de baja de un comprobante ante SUNAT."""
-        return await self.request("POST", f"documents/{document_id}/void", json_data={"reason": reason})
+        return await self.request(
+            "POST", f"documents/{document_id}/void", json_data={"reason": reason}
+        )
 
     # ==========================================
     # Guías de Remisión Electrónica (GRE)
@@ -215,7 +240,9 @@ class FacturadorClient:
 
     async def void_despatch(self, despatch_id: str, reason: str) -> Dict[str, Any]:
         """Solicita la anulación de una Guía de Remisión."""
-        return await self.request("POST", f"despatches/{despatch_id}/void", json_data={"reason": reason})
+        return await self.request(
+            "POST", f"despatches/{despatch_id}/void", json_data={"reason": reason}
+        )
 
 
 # Instancia singleton preconfigurada

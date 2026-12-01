@@ -1,7 +1,7 @@
-"""Módulo puente de compatibilidad para factos_client hacia el gateway desacoplado."""
+"""Módulo puente de compatibilidad para haniafacs_client hacia el gateway desacoplado."""
 
 from src.services.facturador.client import FacturadorClient, facturador_gateway
 
 # Alias retrocompatible
-factos_client = facturador_gateway
-FactosClient = FacturadorClient
+haniafacs_client = facturador_gateway
+HaniafacsClient = FacturadorClient

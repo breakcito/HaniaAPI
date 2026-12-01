@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from src.core.deps import get_current_user
 from src.models.user import User
-from src.services.factos_client import factos_client
+from src.services.haniafacs_client import haniafacs_client
 from src.services.facturador.responses import sanitize_error_text
 
 router = APIRouter(prefix="/services", tags=["Servicios Auxiliares SUNAT / RENIEC"])
@@ -15,7 +15,7 @@ async def lookup_ruc(
     if len(number) != 11 or not number.isdigit():
         raise HTTPException(status_code=400, detail="El RUC debe tener exactamente 11 dígitos numéricos")
 
-    result = await factos_client.get_ruc_data(number)
+    result = await haniafacs_client.get_ruc_data(number)
     if result.get("error"):
         raise HTTPException(
             status_code=result.get("status_code", 400),
@@ -32,7 +32,7 @@ async def lookup_dni(
     if len(number) != 8 or not number.isdigit():
         raise HTTPException(status_code=400, detail="El DNI debe tener exactamente 8 dígitos numéricos")
 
-    result = await factos_client.get_dni_data(number)
+    result = await haniafacs_client.get_dni_data(number)
     if result.get("error"):
         raise HTTPException(
             status_code=result.get("status_code", 400),
@@ -46,7 +46,7 @@ async def get_exchange_rate(
     source: str = "sunat",
     current_user: User = Depends(get_current_user),
 ):
-    result = await factos_client.get_exchange_rate(date=date, source=source)
+    result = await haniafacs_client.get_exchange_rate(date=date, source=source)
     if result.get("error"):
         return {
             "status": "success",

@@ -79,14 +79,15 @@ async def stream_webhook_updates(request: Request):
         },
     )
 
-@router.post("/factos", status_code=status.HTTP_200_OK)
-async def receive_factos_webhook(
+
+@router.post("/haniafacs", status_code=status.HTTP_200_OK)
+async def receive_haniafacs_webhook(
     request: Request,
     db: Session = Depends(get_db),
-    x_factos_event: Optional[str] = Header(None, alias="X-Factos-Event"),
-    x_factos_signature: Optional[str] = Header(None, alias="X-Factos-Signature"),
+    x_haniafacs_event: Optional[str] = Header(None, alias="X-Haniafacs-Event"),
+    x_haniafacs_signature: Optional[str] = Header(None, alias="X-Haniafacs-Signature"),
 ):
-    """Receptor oficial de eventos asíncronos emitidos por Factos API (facturador electrónico).
+    """Receptor oficial de eventos asíncronos emitidos por Haniafacs API (facturador electrónico).
 
     Actualiza en tiempo real el estado ante SUNAT de Facturas, Boletas, Notas y Guías,
     almacenando los enlaces definitivos de descarga XML, CDR y PDF.
@@ -94,12 +95,12 @@ async def receive_factos_webhook(
     try:
         payload = await request.json()
     except Exception as exc:
-        logger.error(f"Error parseando cuerpo del webhook de Factos: {exc}")
+        logger.error(f"Error parseando cuerpo del webhook de Haniafacs: {exc}")
         raise HTTPException(status_code=400, detail="Formato JSON no válido")
 
-    event = x_factos_event or payload.get("event", "unknown")
+    event = x_haniafacs_event or payload.get("event", "unknown")
     data = payload.get("data", {})
-    factos_id = str(data.get("id")) if data.get("id") else None
+    haniafacs_id = str(data.get("id")) if data.get("id") else None
     external_id = str(data.get("external_id")) if data.get("external_id") else None
     series = data.get("series")
     correlative = data.get("correlative")
@@ -117,15 +118,30 @@ async def receive_factos_webhook(
     if event.startswith("despatch."):
         despatch = None
         for attempt in range(2):
-            if factos_id:
-                despatch = db.query(Despatch).options(joinedload(Despatch.items)).filter(Despatch.facturador_despatch_id == factos_id).first()
+            if haniafacs_id:
+                despatch = (
+                    db.query(Despatch)
+                    .options(joinedload(Despatch.items))
+                    .filter(Despatch.facturador_despatch_id == haniafacs_id)
+                    .first()
+                )
             if not despatch and external_id and external_id.isdigit():
-                despatch = db.query(Despatch).options(joinedload(Despatch.items)).filter(Despatch.id == int(external_id)).first()
+                despatch = (
+                    db.query(Despatch)
+                    .options(joinedload(Despatch.items))
+                    .filter(Despatch.id == int(external_id))
+                    .first()
+                )
             if not despatch and series and correlative:
-                despatch = db.query(Despatch).options(joinedload(Despatch.items)).filter(
-                    Despatch.series == series.upper(),
-                    Despatch.correlative == int(correlative),
-                ).first()
+                despatch = (
+                    db.query(Despatch)
+                    .options(joinedload(Despatch.items))
+                    .filter(
+                        Despatch.series == series.upper(),
+                        Despatch.correlative == int(correlative),
+                    )
+                    .first()
+                )
             if despatch or attempt == 1:
                 break
             await asyncio.sleep(0.5)
@@ -133,13 +149,15 @@ async def receive_factos_webhook(
 
         if despatch:
             despatch_id = despatch.id
-            if factos_id and not despatch.facturador_despatch_id:
-                despatch.facturador_despatch_id = factos_id
+            if haniafacs_id and not despatch.facturador_despatch_id:
+                despatch.facturador_despatch_id = haniafacs_id
 
             if event == "despatch.accepted":
                 despatch.status = "accepted"
                 despatch.sunat_code = sunat_info.get("code", "0")
-                despatch.sunat_description = sunat_info.get("description", "Guía aceptada por SUNAT")
+                despatch.sunat_description = sunat_info.get(
+                    "description", "Guía aceptada por SUNAT"
+                )
                 if links.get("pdf"):
                     despatch.pdf_url = str(links["pdf"]).replace("hhttp://", "http://")
                 if links.get("xml"):
@@ -149,14 +167,20 @@ async def receive_factos_webhook(
             elif event == "despatch.rejected":
                 despatch.status = "rejected"
                 despatch.sunat_code = sunat_info.get("code", "99")
-                despatch.sunat_description = sunat_info.get("description", "Guía rechazada por SUNAT")
+                despatch.sunat_description = sunat_info.get(
+                    "description", "Guía rechazada por SUNAT"
+                )
             elif event in ["despatch.processing", "despatch.sending"]:
                 despatch.status = "sending"
-                despatch.sunat_description = sunat_info.get("description", "Enviando o en proceso con SUNAT")
+                despatch.sunat_description = sunat_info.get(
+                    "description", "Enviando o en proceso con SUNAT"
+                )
             elif event in ["despatch.error", "despatch.failed", "despatch.waiting"]:
                 despatch.status = "error" if "waiting" not in event else "sending"
                 despatch.sunat_code = sunat_info.get("code", "ERROR")
-                despatch.sunat_description = sunat_info.get("description", "Error de comunicación o envío con SUNAT")
+                despatch.sunat_description = sunat_info.get(
+                    "description", "Error de comunicación o envío con SUNAT"
+                )
             elif event == "despatch.voided":
                 despatch.status = "voided"
 
@@ -165,7 +189,9 @@ async def receive_factos_webhook(
                 sse_payload = {
                     "type": "despatch",
                     "event": event,
-                    "data": DespatchOut.model_validate(despatch).model_dump(mode="json"),
+                    "data": DespatchOut.model_validate(despatch).model_dump(
+                        mode="json"
+                    ),
                 }
             except Exception as exc:
                 logger.warning(f"No se pudo serializar DespatchOut para SSE: {exc}")
@@ -192,15 +218,30 @@ async def receive_factos_webhook(
     else:
         document = None
         for attempt in range(2):
-            if factos_id:
-                document = db.query(Document).options(joinedload(Document.items)).filter(Document.facturador_document_id == factos_id).first()
+            if haniafacs_id:
+                document = (
+                    db.query(Document)
+                    .options(joinedload(Document.items))
+                    .filter(Document.facturador_document_id == haniafacs_id)
+                    .first()
+                )
             if not document and external_id and external_id.isdigit():
-                document = db.query(Document).options(joinedload(Document.items)).filter(Document.id == int(external_id)).first()
+                document = (
+                    db.query(Document)
+                    .options(joinedload(Document.items))
+                    .filter(Document.id == int(external_id))
+                    .first()
+                )
             if not document and series and correlative:
-                document = db.query(Document).options(joinedload(Document.items)).filter(
-                    Document.series == series.upper(),
-                    Document.correlative == int(correlative),
-                ).first()
+                document = (
+                    db.query(Document)
+                    .options(joinedload(Document.items))
+                    .filter(
+                        Document.series == series.upper(),
+                        Document.correlative == int(correlative),
+                    )
+                    .first()
+                )
             if document or attempt == 1:
                 break
             await asyncio.sleep(0.5)
@@ -208,13 +249,15 @@ async def receive_factos_webhook(
 
         if document:
             document_id = document.id
-            if factos_id and not document.facturador_document_id:
-                document.facturador_document_id = factos_id
+            if haniafacs_id and not document.facturador_document_id:
+                document.facturador_document_id = haniafacs_id
 
             if event == "document.accepted":
                 document.status = "accepted"
                 document.sunat_code = sunat_info.get("code", "0")
-                document.sunat_description = sunat_info.get("description", "Comprobante aceptado por SUNAT")
+                document.sunat_description = sunat_info.get(
+                    "description", "Comprobante aceptado por SUNAT"
+                )
                 if links.get("pdf"):
                     document.pdf_url = str(links["pdf"]).replace("hhttp://", "http://")
                 if links.get("xml"):
@@ -224,28 +267,42 @@ async def receive_factos_webhook(
             elif event == "document.rejected":
                 document.status = "rejected"
                 document.sunat_code = sunat_info.get("code", "99")
-                document.sunat_description = sunat_info.get("description", "Comprobante rechazado por SUNAT")
+                document.sunat_description = sunat_info.get(
+                    "description", "Comprobante rechazado por SUNAT"
+                )
             elif event in ["document.processing", "document.sending"]:
                 document.status = "sending"
-                document.sunat_description = sunat_info.get("description", "Enviando o en proceso con SUNAT")
+                document.sunat_description = sunat_info.get(
+                    "description", "Enviando o en proceso con SUNAT"
+                )
             elif event in ["document.error", "document.failed", "document.waiting"]:
                 document.status = "error" if "waiting" not in event else "sending"
                 document.sunat_code = sunat_info.get("code", "ERROR")
-                document.sunat_description = sunat_info.get("description", "Error de comunicación o envío con SUNAT")
+                document.sunat_description = sunat_info.get(
+                    "description", "Error de comunicación o envío con SUNAT"
+                )
             elif event == "document.voided":
                 document.status = "voided"
                 document.voided_at = now_peru()
                 if links.get("xml"):
-                    document.void_xml_url = str(links["xml"]).replace("hhttp://", "http://")
+                    document.void_xml_url = str(links["xml"]).replace(
+                        "hhttp://", "http://"
+                    )
                 if links.get("cdr"):
-                    document.void_cdr_url = str(links["cdr"]).replace("hhttp://", "http://")
+                    document.void_cdr_url = str(links["cdr"]).replace(
+                        "hhttp://", "http://"
+                    )
 
-            process_message = f"Comprobante ID {document.id} actualizado a {document.status}"
+            process_message = (
+                f"Comprobante ID {document.id} actualizado a {document.status}"
+            )
             try:
                 sse_payload = {
                     "type": "document",
                     "event": event,
-                    "data": DocumentOut.model_validate(document).model_dump(mode="json"),
+                    "data": DocumentOut.model_validate(document).model_dump(
+                        mode="json"
+                    ),
                 }
             except Exception as exc:
                 logger.warning(f"No se pudo serializar DocumentOut para SSE: {exc}")
@@ -266,14 +323,16 @@ async def receive_factos_webhook(
                     },
                 }
         else:
-            process_message = f"Comprobante {series}-{correlative} no encontrado localmente"
+            process_message = (
+                f"Comprobante {series}-{correlative} no encontrado localmente"
+            )
 
     # 3. Guardar log de auditoría
     webhook_log = WebhookLog(
         event_type=event,
         document_id=document_id,
         despatch_id=despatch_id,
-        signature=x_factos_signature,
+        signature=x_haniafacs_signature,
         payload=payload,
         status_processed="processed",
         message=process_message,
@@ -285,7 +344,7 @@ async def receive_factos_webhook(
     if sse_payload:
         await _broadcast_sse(sse_payload)
 
-    logger.info(f"Factos Webhook recibido con éxito: [{event}] -> {process_message}")
+    logger.info(f"Haniafacs Webhook recibido con éxito: [{event}] -> {process_message}")
     return {
         "status": "success",
         "message": process_message,

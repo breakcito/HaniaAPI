@@ -1,11 +1,11 @@
-"""Vinculación entre una empresa de Hania y su empresa emisora en Factos.
+"""Vinculación entre una empresa de Hania y su empresa emisora en Haniafacs.
 
 Reglas:
-- Modo prueba: siempre se emite con la empresa de prueba (SUNAT Beta) de la cuenta Factos
-  asociada a la API Key. Factos la crea automáticamente si no existe.
-- Modo real: se usa `company.facturador_company_id`. Si está vacío se busca en Factos una
+- Modo prueba: siempre se emite con la empresa de prueba (SUNAT Beta) de la cuenta Haniafacs
+  asociada a la API Key. Haniafacs la crea automáticamente si no existe.
+- Modo real: se usa `company.facturador_company_id`. Si está vacío se busca en Haniafacs una
   empresa con el mismo RUC (auto-vinculación). Si no existe, la empresa debe registrarse
-  en Factos con sus credenciales SUNAT (ver `register_company`).
+  en Haniafacs con sus credenciales SUNAT (ver `register_company`).
 """
 
 from typing import Any, Dict, Optional
@@ -15,8 +15,8 @@ from src.models.company import Company
 from src.services.facturador.client import facturador_gateway
 
 
-class FactosLinkError(Exception):
-    """La empresa no puede emitir porque no está registrada/vinculada en Factos."""
+class HaniafacsLinkError(Exception):
+    """La empresa no puede emitir porque no está registrada/vinculada en Haniafacs."""
 
 
 def _webhook_fields() -> Dict[str, Any]:
@@ -28,35 +28,39 @@ def _webhook_fields() -> Dict[str, Any]:
     return fields
 
 
-async def _ensure_webhook(factos_company: Dict[str, Any]) -> None:
-    """Apunta el webhook de la empresa en Factos hacia Hania (si está configurado)."""
+async def _ensure_webhook(haniafacs_company: Dict[str, Any]) -> None:
+    """Apunta el webhook de la empresa en Haniafacs hacia Hania (si está configurado)."""
     fields = _webhook_fields()
-    if fields and factos_company.get("webhook_url") != fields["webhook_url"]:
-        await facturador_gateway.update_company(str(factos_company["id"]), fields)
+    if fields and haniafacs_company.get("webhook_url") != fields["webhook_url"]:
+        await facturador_gateway.update_company(str(haniafacs_company["id"]), fields)
 
 
 _CACHED_TEST_COMPANY_ID: Optional[str] = None
 
 
 async def get_test_company_id() -> str:
-    """Devuelve (creándola si hace falta) la empresa de prueba SUNAT Beta en Factos."""
+    """Devuelve (creándola si hace falta) la empresa de prueba SUNAT Beta en Haniafacs."""
     global _CACHED_TEST_COMPANY_ID
     if _CACHED_TEST_COMPANY_ID:
         return _CACHED_TEST_COMPANY_ID
 
     res = await facturador_gateway.create_test_company()
     if res.get("error") or not res.get("data"):
-        raise FactosLinkError(f"No se pudo obtener la empresa de prueba en Factos: {res.get('message')}")
+        raise HaniafacsLinkError(
+            f"No se pudo obtener la empresa de prueba en Haniafacs: {res.get('message')}"
+        )
     await _ensure_webhook(res["data"])
     _CACHED_TEST_COMPANY_ID = str(res["data"]["id"])
     return _CACHED_TEST_COMPANY_ID
 
 
 async def find_company_by_ruc(ruc: str) -> Optional[Dict[str, Any]]:
-    """Busca en Factos una empresa real (producción) con el RUC dado."""
+    """Busca en Haniafacs una empresa real (producción) con el RUC dado."""
     res = await facturador_gateway.list_companies()
     if res.get("error"):
-        raise FactosLinkError(f"No se pudo consultar Factos: {res.get('message')}")
+        raise HaniafacsLinkError(
+            f"No se pudo consultar Haniafacs: {res.get('message')}"
+        )
     for item in res.get("data", []):
         if item.get("ruc") == ruc and item.get("is_production"):
             return item
@@ -64,7 +68,7 @@ async def find_company_by_ruc(ruc: str) -> Optional[Dict[str, Any]]:
 
 
 async def try_auto_link(db: Session, company: Company) -> Optional[str]:
-    """Vincula la empresa con Factos por RUC si ya existe allá. No lanza error si no existe."""
+    """Vincula la empresa con Haniafacs por RUC si ya existe allá. No lanza error si no existe."""
     if company.facturador_company_id:
         return company.facturador_company_id
     if not company.is_production:
@@ -79,20 +83,22 @@ async def try_auto_link(db: Session, company: Company) -> Optional[str]:
     return company.facturador_company_id
 
 
-async def resolve_factos_company_id(db: Session, company: Company, is_test_mode: bool) -> str:
-    """Determina con qué empresa de Factos se debe emitir el comprobante/guía."""
+async def resolve_haniafacs_company_id(
+    db: Session, company: Company, is_test_mode: bool
+) -> str:
+    """Determina con qué empresa de Haniafacs se debe emitir el comprobante/guía."""
     if is_test_mode:
         if not company.is_production and company.facturador_company_id:
             return company.facturador_company_id
         return await get_test_company_id()
 
-    factos_id = await try_auto_link(db, company)
-    if not factos_id:
-        raise FactosLinkError(
+    haniafacs_id = await try_auto_link(db, company)
+    if not haniafacs_id:
+        raise HaniafacsLinkError(
             f"La empresa {company.business_name} (RUC {company.ruc}) aún no está habilitada para facturar. "
             "Regístrela en el facturador desde Empresas → 'Habilitar facturación' con su usuario SOL y certificado digital."
         )
-    return factos_id
+    return haniafacs_id
 
 
 async def register_company(
@@ -106,7 +112,7 @@ async def register_company(
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Registra la empresa en Factos con sus credenciales SUNAT y guarda el vínculo."""
+    """Registra la empresa en Haniafacs con sus credenciales SUNAT y guarda el vínculo."""
     data = {
         "ruc": company.ruc,
         "business_name": company.business_name,
@@ -124,7 +130,9 @@ async def register_company(
         "is_production": company.is_production,
         **_webhook_fields(),
     }
-    res = await facturador_gateway.create_company_with_certificate(data, certificate, certificate_filename)
+    res = await facturador_gateway.create_company_with_certificate(
+        data, certificate, certificate_filename
+    )
     if res.get("error"):
         return res
 

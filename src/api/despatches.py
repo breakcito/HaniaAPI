@@ -13,12 +13,25 @@ from src.models.despatch import Despatch, DespatchItem
 from src.models.series import CompanySeries
 from src.models.carrier import Carrier
 from src.models.employee import Employee
-from src.schemas.despatch import DespatchCreate, DespatchOut, DespatchVoidRequest, DespatchItemSchema
-from src.services.factos_client import factos_client
-from src.services.facturador.company_link import resolve_factos_company_id, FactosLinkError
-from src.services.facturador.responses import map_status, file_urls, raise_factos_error
+from src.schemas.despatch import (
+    DespatchCreate,
+    DespatchOut,
+    DespatchVoidRequest,
+    DespatchItemSchema,
+)
+from src.services.haniafacs_client import haniafacs_client
+from src.services.facturador.company_link import (
+    resolve_haniafacs_company_id,
+    HaniafacsLinkError,
+)
+from src.services.facturador.responses import (
+    map_status,
+    file_urls,
+    raise_haniafacs_error,
+)
 
 router = APIRouter(prefix="/despatches", tags=["Guías de Remisión Electrónica"])
+
 
 @router.get("", response_model=List[DespatchOut])
 def list_despatches(
@@ -29,7 +42,9 @@ def list_despatches(
     search: Optional[str] = Query(None),
     offset: int = Query(0, ge=0),
     limit: int = Query(50, le=200),
-    include_inactive: bool = Query(False, description="Incluir guías eliminadas lógicamente"),
+    include_inactive: bool = Query(
+        False, description="Incluir guías eliminadas lógicamente"
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -47,11 +62,11 @@ def list_despatches(
     if search:
         pattern = f"%{search}%"
         q = q.filter(
-            (Despatch.series.ilike(pattern)) |
-            (Despatch.transfer_reason.ilike(pattern))
+            (Despatch.series.ilike(pattern)) | (Despatch.transfer_reason.ilike(pattern))
         )
 
     return q.order_by(Despatch.created_at.desc()).offset(offset).limit(limit).all()
+
 
 @router.get("/{despatch_id}", response_model=DespatchOut)
 def get_despatch(
@@ -59,10 +74,16 @@ def get_despatch(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    gre = db.query(Despatch).options(joinedload(Despatch.items)).filter(Despatch.id == despatch_id).first()
+    gre = (
+        db.query(Despatch)
+        .options(joinedload(Despatch.items))
+        .filter(Despatch.id == despatch_id)
+        .first()
+    )
     if not gre:
         raise HTTPException(status_code=404, detail="Guía de remisión no encontrada")
     return gre
+
 
 @router.post("", response_model=DespatchOut, status_code=status.HTTP_201_CREATED)
 async def create_despatch(
@@ -76,12 +97,18 @@ async def create_despatch(
 
     # 1. Si se indicó corregir una guía anterior, darla de baja automáticamente
     if payload.previous_despatch_id_to_void:
-        prev_gre = db.query(Despatch).filter(Despatch.id == payload.previous_despatch_id_to_void).first()
+        prev_gre = (
+            db.query(Despatch)
+            .filter(Despatch.id == payload.previous_despatch_id_to_void)
+            .first()
+        )
         if prev_gre and prev_gre.status != "voided":
             void_reason = "Baja por reemisión y corrección de datos de guía de remisión"
             if prev_gre.facturador_despatch_id:
                 try:
-                    await factos_client.void_despatch(prev_gre.facturador_despatch_id, void_reason)
+                    await haniafacs_client.void_despatch(
+                        prev_gre.facturador_despatch_id, void_reason
+                    )
                 except Exception:
                     pass
             prev_gre.status = "voided"
@@ -91,19 +118,28 @@ async def create_despatch(
     series = payload.series.strip().upper()
 
     # 2. Determinar correlativo
-    series_record = db.query(CompanySeries).filter(
-        CompanySeries.company_id == company.id,
-        CompanySeries.document_type == payload.type_code,
-        CompanySeries.series == series,
-    ).first()
+    series_record = (
+        db.query(CompanySeries)
+        .filter(
+            CompanySeries.company_id == company.id,
+            CompanySeries.document_type == payload.type_code,
+            CompanySeries.series == series,
+        )
+        .first()
+    )
     if payload.correlative is not None and payload.correlative > 0:
         correlative = payload.correlative
     else:
-        max_corr = db.query(func.max(Despatch.correlative)).filter(
-            Despatch.company_id == company.id,
-            Despatch.type_code == payload.type_code,
-            Despatch.series == series,
-        ).scalar() or 0
+        max_corr = (
+            db.query(func.max(Despatch.correlative))
+            .filter(
+                Despatch.company_id == company.id,
+                Despatch.type_code == payload.type_code,
+                Despatch.series == series,
+            )
+            .scalar()
+            or 0
+        )
         base_corr = series_record.correlative_current if series_record else 0
         correlative = max(base_corr, max_corr) + 1
 
@@ -111,11 +147,19 @@ async def create_despatch(
     observations = payload.observations
     if payload.is_referential_weight:
         if not observations or "REFERENCIAL" not in observations.upper():
-            observations = (observations + " - EL PESO ES REFERENCIAL") if observations else "EL PESO ES REFERENCIAL"
+            observations = (
+                (observations + " - EL PESO ES REFERENCIAL")
+                if observations
+                else "EL PESO ES REFERENCIAL"
+            )
 
     # 4. Certificado vehicular / TUCE
     vehicle_dict = payload.vehicle or {}
-    vehicle_cert = payload.vehicle_certificate or vehicle_dict.get("tuce") or vehicle_dict.get("certificate")
+    vehicle_cert = (
+        payload.vehicle_certificate
+        or vehicle_dict.get("tuce")
+        or vehicle_dict.get("certificate")
+    )
 
     # 4.1 Guardar/actualizar transportista y su último N° Registro MTC
     if payload.carrier and payload.carrier.get("doc_number"):
@@ -124,7 +168,9 @@ async def create_despatch(
         c_mtc = str(payload.carrier.get("mtc") or "").strip().upper() or None
         if c_ruc and c_name:
             try:
-                existing_carrier = db.query(Carrier).filter(Carrier.ruc == c_ruc).first()
+                existing_carrier = (
+                    db.query(Carrier).filter(Carrier.ruc == c_ruc).first()
+                )
                 if existing_carrier:
                     existing_carrier.name = c_name
                     if c_mtc:
@@ -153,9 +199,9 @@ async def create_despatch(
         d_lic = str(payload.driver.get("license") or "").strip().upper() or None
         if d_doc and d_name:
             try:
-                existing_driver = db.query(Employee).filter(
-                    Employee.document_number == d_doc
-                ).first()
+                existing_driver = (
+                    db.query(Employee).filter(Employee.document_number == d_doc).first()
+                )
                 if existing_driver:
                     if d_lic and existing_driver.license_number != d_lic:
                         existing_driver.license_number = d_lic
@@ -225,7 +271,11 @@ async def create_despatch(
 
     created_items = []
     for it in despatch_items:
-        desc = it.description.strip() if it.description else "Mineral en bruto sin procesar"
+        desc = (
+            it.description.strip()
+            if it.description
+            else "Mineral en bruto sin procesar"
+        )
         gre_item = DespatchItem(
             despatch_id=new_gre.id,
             internal_code=it.internal_code,
@@ -239,17 +289,21 @@ async def create_despatch(
 
     # Actualizar correlativo de la serie
     if series_record:
-        series_record.correlative_current = max(series_record.correlative_current, correlative)
+        series_record.correlative_current = max(
+            series_record.correlative_current, correlative
+        )
 
-    # 5. Enviar a Factos API (con enlace inmediato al PDF)
+    # 5. Enviar a Haniafacs API (con enlace inmediato al PDF)
     try:
-        factos_company_id = await resolve_factos_company_id(db, company, payload.is_test_mode)
-    except FactosLinkError as exc:
+        haniafacs_company_id = await resolve_haniafacs_company_id(
+            db, company, payload.is_test_mode
+        )
+    except HaniafacsLinkError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    factos_rel_docs = None
+    haniafacs_rel_docs = None
     if payload.related_documents:
-        factos_rel_docs = []
+        haniafacs_rel_docs = []
         for rd in payload.related_documents:
             rd_item = dict(rd)
             if not rd_item.get("number"):
@@ -259,10 +313,10 @@ async def create_despatch(
                     rd_item["number"] = f"{s}-{c}"
             if not rd_item.get("type_code") and rd_item.get("document_type"):
                 rd_item["type_code"] = rd_item["document_type"]
-            factos_rel_docs.append(rd_item)
+            haniafacs_rel_docs.append(rd_item)
 
-    factos_payload = {
-        "company_id": factos_company_id,
+    haniafacs_payload = {
+        "company_id": haniafacs_company_id,
         "external_id": str(new_gre.id),
         "is_test": payload.is_test_mode,
         "type_code": payload.type_code,
@@ -282,7 +336,7 @@ async def create_despatch(
         "vehicle_certificate": vehicle_cert,
         "company_logo": company.logo_url,
         "observations": observations,
-        "related_documents": factos_rel_docs,
+        "related_documents": haniafacs_rel_docs,
         "recipient": payload.recipient,
         "origin": payload.origin,
         "destination": payload.destination,
@@ -300,20 +354,22 @@ async def create_despatch(
         ],
     }
 
-    result = await factos_client.send_despatch(factos_payload)
+    result = await haniafacs_client.send_despatch(haniafacs_payload)
     if result.get("error"):
         err_code = result.get("status_code", 502)
         new_gre.status = "error" if err_code >= 500 else "rejected"
-        new_gre.sunat_description = result.get("message", "Error al procesar GRE en Factos API")
+        new_gre.sunat_description = result.get(
+            "message", "Error al procesar GRE en Haniafacs API"
+        )
         db.commit()
-        raise_factos_error(result)
+        raise_haniafacs_error(result)
 
     desp_data = result.get("data", {})
-    factos_id = desp_data.get("id")
-    if factos_id:
-        new_gre.facturador_despatch_id = str(factos_id)
+    haniafacs_id = desp_data.get("id")
+    if haniafacs_id:
+        new_gre.facturador_despatch_id = str(haniafacs_id)
         links = desp_data.get("links", {})
-        fallback_urls = file_urls("despatches", str(factos_id))
+        fallback_urls = file_urls("despatches", str(haniafacs_id))
         raw_pdf = links.get("pdf") or fallback_urls["pdf_url"]
         raw_xml = links.get("xml") or fallback_urls["xml_url"]
         raw_cdr = links.get("cdr") or fallback_urls["cdr_url"]
@@ -322,17 +378,22 @@ async def create_despatch(
         new_gre.cdr_url = raw_cdr.replace("hhttp://", "http://")
 
     if new_gre.status == "pending":
-        factos_status = desp_data.get("status", "pending")
-        new_gre.status = map_status(factos_status)
+        haniafacs_status = desp_data.get("status", "pending")
+        new_gre.status = map_status(haniafacs_status)
         if new_gre.status == "accepted":
             new_gre.sunat_code = "0"
-            new_gre.sunat_description = desp_data.get("sunat_description", "Guía aceptada por SUNAT")
+            new_gre.sunat_description = desp_data.get(
+                "sunat_description", "Guía aceptada por SUNAT"
+            )
         else:
             new_gre.sunat_code = "0"
-            new_gre.sunat_description = "Guía emitida y encolada para procesamiento en Factos."
+            new_gre.sunat_description = (
+                "Guía emitida y encolada para procesamiento en Haniafacs."
+            )
 
     db.commit()
     return new_gre
+
 
 @router.post("/{despatch_id}/sync-status", response_model=DespatchOut)
 async def sync_despatch_status(
@@ -340,7 +401,7 @@ async def sync_despatch_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Consulta el estado actualizado de la guía de remisión en Factos API."""
+    """Consulta el estado actualizado de la guía de remisión en Haniafacs API."""
     gre = db.query(Despatch).filter(Despatch.id == despatch_id).first()
     if not gre:
         raise HTTPException(status_code=404, detail="Guía de remisión no encontrada")
@@ -348,15 +409,18 @@ async def sync_despatch_status(
     if not gre.facturador_despatch_id:
         return gre
 
-    res = await factos_client.get_despatch(gre.facturador_despatch_id)
+    res = await haniafacs_client.get_despatch(gre.facturador_despatch_id)
     if res.get("error"):
-        raise HTTPException(status_code=502, detail=res.get("message", "No se pudo consultar el estado en Factos"))
+        raise HTTPException(
+            status_code=502,
+            detail=res.get("message", "No se pudo consultar el estado en Haniafacs"),
+        )
 
     data = res.get("data", {})
     if data:
-        factos_status = data.get("status")
-        if factos_status:
-            gre.status = map_status(factos_status)
+        haniafacs_status = data.get("status")
+        if haniafacs_status:
+            gre.status = map_status(haniafacs_status)
         sunat_info = data.get("sunat") or {}
         if sunat_info.get("code"):
             gre.sunat_code = str(sunat_info["code"])
@@ -376,6 +440,7 @@ async def sync_despatch_status(
 
     return gre
 
+
 @router.post("/{despatch_id}/void", response_model=DespatchOut)
 async def void_despatch(
     despatch_id: int,
@@ -391,9 +456,11 @@ async def void_despatch(
         raise HTTPException(status_code=400, detail="La guía ya se encuentra anulada")
 
     if gre.facturador_despatch_id:
-        result = await factos_client.void_despatch(gre.facturador_despatch_id, payload.reason)
+        result = await haniafacs_client.void_despatch(
+            gre.facturador_despatch_id, payload.reason
+        )
         if result.get("error"):
-            raise_factos_error(result)
+            raise_haniafacs_error(result)
 
     gre.status = "voided"
     gre.void_reason = payload.reason

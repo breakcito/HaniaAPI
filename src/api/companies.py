@@ -9,15 +9,24 @@ from src.models.company import Company
 from src.models.series import CompanySeries
 from src.schemas.company import CompanyCreate, CompanyUpdate, CompanyOut
 from src.services.facturador.client import facturador_gateway
-from src.services.facturador.company_link import try_auto_link, register_company, FactosLinkError
+from src.services.facturador.company_link import (
+    try_auto_link,
+    register_company,
+    HaniafacsLinkError,
+)
 from fastapi import UploadFile, File, Form
 
 router = APIRouter(prefix="/companies", tags=["Multiempresa"])
 
+
 @router.get("", response_model=List[CompanyOut])
 def list_companies(
-    include_inactive: bool = Query(False, description="Incluir empresas eliminadas lógicamente"),
-    is_production: Optional[bool] = Query(None, description="Filtrar por entorno de producción o pruebas"),
+    include_inactive: bool = Query(
+        False, description="Incluir empresas eliminadas lógicamente"
+    ),
+    is_production: Optional[bool] = Query(
+        None, description="Filtrar por entorno de producción o pruebas"
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -27,6 +36,7 @@ def list_companies(
     if is_production is not None:
         q = q.filter(Company.is_production == is_production)
     return q.order_by(Company.is_matrix.desc(), Company.id.asc()).all()
+
 
 @router.get("/{company_id}", response_model=CompanyOut)
 def get_company(
@@ -38,6 +48,7 @@ def get_company(
     if not company:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
     return company
+
 
 @router.post("", response_model=CompanyOut, status_code=status.HTTP_201_CREATED)
 async def create_company(
@@ -54,7 +65,9 @@ async def create_company(
             db.commit()
             db.refresh(existing)
             return existing
-        raise HTTPException(status_code=400, detail="El RUC ya está registrado en el sistema")
+        raise HTTPException(
+            status_code=400, detail="El RUC ya está registrado en el sistema"
+        )
 
     # Intentar obtener datos oficiales si falta información
     if not payload.address or not payload.department:
@@ -97,7 +110,7 @@ async def create_company(
     db.commit()
     db.refresh(company)
 
-    # Intentar vincular automáticamente con Factos si ya está registrada allá
+    # Intentar vincular automáticamente con Haniafacs si ya está registrada allá
     try:
         await try_auto_link(db, company)
     except Exception:
@@ -114,17 +127,20 @@ async def create_company(
         ("09", "T001", "Serie Guías Remitente"),
     ]
     for doc_type, ser, desc in default_series_specs:
-        db.add(CompanySeries(
-            company_id=company.id,
-            document_type=doc_type,
-            series=ser,
-            correlative_current=0,
-            description=desc,
-            is_active=True,
-        ))
+        db.add(
+            CompanySeries(
+                company_id=company.id,
+                document_type=doc_type,
+                series=ser,
+                correlative_current=0,
+                description=desc,
+                is_active=True,
+            )
+        )
     db.commit()
 
     return company
+
 
 @router.post("/{company_id}/enable-facturador", response_model=CompanyOut)
 async def enable_company_in_facturador(
@@ -138,14 +154,16 @@ async def enable_company_in_facturador(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Habilita la empresa en Factos subiendo su certificado digital y credenciales SOL."""
+    """Habilita la empresa en Haniafacs subiendo su certificado digital y credenciales SOL."""
     company = db.query(Company).filter(Company.id == company_id).first()
     if not company:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
 
     cert_bytes = await certificate.read()
     if not cert_bytes:
-        raise HTTPException(status_code=400, detail="El archivo del certificado digital está vacío")
+        raise HTTPException(
+            status_code=400, detail="El archivo del certificado digital está vacío"
+        )
 
     res = await register_company(
         db=db,
@@ -159,10 +177,14 @@ async def enable_company_in_facturador(
         client_secret=client_secret.strip() if client_secret else None,
     )
     if res.get("error"):
-        raise HTTPException(status_code=422, detail=res.get("message", "Error al registrar empresa en Factos"))
+        raise HTTPException(
+            status_code=422,
+            detail=res.get("message", "Error al registrar empresa en Haniafacs"),
+        )
 
     db.refresh(company)
     return company
+
 
 @router.put("/{company_id}", response_model=CompanyOut)
 def update_company(
@@ -185,6 +207,7 @@ def update_company(
 
     return company
 
+
 @router.delete("/{company_id}", status_code=status.HTTP_200_OK)
 def delete_company(
     company_id: int,
@@ -196,12 +219,22 @@ def delete_company(
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
 
     if company.is_matrix:
-        raise HTTPException(status_code=400, detail="No se puede eliminar la empresa matriz principal")
+        raise HTTPException(
+            status_code=400, detail="No se puede eliminar la empresa matriz principal"
+        )
 
     if not company.is_active:
-        return {"message": "La empresa ya se encuentra inactiva", "id": company_id, "is_active": False}
+        return {
+            "message": "La empresa ya se encuentra inactiva",
+            "id": company_id,
+            "is_active": False,
+        }
 
     company.is_active = False
     company.deleted_at = datetime.now(timezone.utc)
     db.commit()
-    return {"message": "Empresa eliminada con éxito", "id": company_id, "is_active": False}
+    return {
+        "message": "Empresa eliminada con éxito",
+        "id": company_id,
+        "is_active": False,
+    }
