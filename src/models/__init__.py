@@ -14,6 +14,7 @@ from src.models.purchase import PurchaseDocument
 from src.models.establishment import Establishment
 from src.models.recipient import Recipient
 from src.models.mill import Mill
+from src.models.carrier import Carrier
 
 __all__ = [
     "User",
@@ -35,4 +36,5 @@ __all__ = [
     "Establishment",
     "Recipient",
     "Mill",
+    "Carrier",
 ]

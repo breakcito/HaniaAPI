@@ -30,18 +30,60 @@ def file_urls(resource: str, factos_id: str) -> Dict[str, str]:
     return {"pdf_url": f"{base}/pdf", "xml_url": f"{base}/xml", "cdr_url": f"{base}/cdr"}
 
 
+def sanitize_error_text(raw: Any, fallback: str = "Ocurrió un error al procesar la solicitud.") -> str:
+    """Convierte respuestas JSON/listas/errores técnicos en texto plano legible para el usuario."""
+    import json
+    import re
+
+    if raw is None:
+        return fallback
+    if isinstance(raw, list):
+        parts = [sanitize_error_text(item, "") for item in raw]
+        joined = " | ".join(p for p in parts if p)
+        return joined or fallback
+    if isinstance(raw, dict):
+        for key in ("detail", "message", "error", "msg", "description"):
+            val = raw.get(key)
+            if val and not isinstance(val, bool):
+                return sanitize_error_text(val, fallback)
+        if "errors" in raw:
+            return sanitize_error_text(raw["errors"], fallback)
+        vals = [sanitize_error_text(v, "") for v in raw.values() if v]
+        joined = " | ".join(p for p in vals if p)
+        return joined or fallback
+
+    text = str(raw).strip()
+    if not text:
+        return fallback
+
+    # Si el texto contiene un JSON embebido al final (ej: "Error (422): {\"message\": \"...\"}")
+    json_match = re.search(r"(\{.*\}|\[.*\])$", text, re.DOTALL)
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(1))
+            extracted = sanitize_error_text(parsed, "")
+            prefix = text[: json_match.start()].strip().rstrip(":").strip()
+            if extracted:
+                return f"{prefix}: {extracted}" if prefix and extracted.lower() not in prefix.lower() else extracted
+        except Exception:
+            pass
+
+    return text
+
+
 def raise_factos_error(result: Dict[str, Any]) -> None:
     """Convierte un error de Factos en un HTTP 422/502 legible para el frontend."""
-    message = result.get("message") or "Error al procesar en el facturador"
+    message = sanitize_error_text(result.get("message"), "Error al procesar en el facturador")
     raw_errors = result.get("errors")
     details = []
     if isinstance(raw_errors, dict):
-        details = [str(msg) for msgs in raw_errors.values() for msg in (msgs if isinstance(msgs, list) else [msgs])]
+        details = [sanitize_error_text(msg, "") for msgs in raw_errors.values() for msg in (msgs if isinstance(msgs, list) else [msgs])]
     elif isinstance(raw_errors, list):
-        details = [str(x) for x in raw_errors]
+        details = [sanitize_error_text(x, "") for x in raw_errors]
     elif raw_errors:
-        details = [str(raw_errors)]
+        details = [sanitize_error_text(raw_errors, "")]
 
+    details = [d for d in details if d]
     if details:
         message = " | ".join(details)
 

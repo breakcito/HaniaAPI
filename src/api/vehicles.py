@@ -48,6 +48,7 @@ def create_vehicle(
         brand=payload.brand.strip() if payload.brand else None,
         model=payload.model.strip() if payload.model else None,
         mtc_authorization=payload.mtc_authorization.strip() if payload.mtc_authorization else None,
+        tuce=payload.tuce.strip().upper() if payload.tuce else None,
         is_active=True,
     )
     db.add(veh)

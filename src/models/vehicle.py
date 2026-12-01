@@ -13,6 +13,7 @@ class Vehicle(Base):
     brand = Column(String(50), nullable=True) # Ej. "Volvo", "Scania", "Toyota"
     model = Column(String(50), nullable=True)
     mtc_authorization = Column(String(50), nullable=True) # Certificado de habilitación vehicular del MTC
+    tuce = Column(String(50), nullable=True) # Tarjeta Única de Circulación Electrónica (TUCE)
     
     is_active = Column(Boolean, default=True, nullable=False, index=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)

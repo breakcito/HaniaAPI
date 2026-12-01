@@ -7,20 +7,113 @@ from src.core.deps import get_current_user
 from src.models.user import User
 from src.models.company import Company
 from src.models.bank import Bank, BankAccount
-from src.schemas.bank import BankOut, BankAccountCreate, BankAccountUpdate, BankAccountOut
+from src.schemas.bank import (
+    BankCreate,
+    BankUpdate,
+    BankOut,
+    BankAccountCreate,
+    BankAccountUpdate,
+    BankAccountOut,
+)
 
 router = APIRouter(tags=["Bancos y Cuentas Bancarias"])
+
+
+def _bank_priority(bank: Bank) -> tuple:
+    """Prioriza BBVA y Banco de la Nación en la parte superior del listado."""
+    code = (bank.code or "").upper()
+    name = (bank.name or "").upper()
+    if code == "BBVA" or "BBVA" in name:
+        return (0, name)
+    if code == "BN" or bank.is_national or "NACION" in name or "NACIÓN" in name:
+        return (1, name)
+    return (2, name)
+
 
 # ==========================================
 # Catálogo de Bancos
 # ==========================================
 @router.get("/banks", response_model=List[BankOut])
 def list_banks(
+    include_inactive: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Lista las entidades bancarias y financieras habilitadas en el sistema."""
-    return db.query(Bank).filter(Bank.is_active == True).order_by(Bank.name.asc()).all()
+    """Lista las entidades bancarias y financieras habilitadas en el sistema (BBVA y BN primero)."""
+    q = db.query(Bank)
+    if not include_inactive:
+        q = q.filter(Bank.is_active == True)
+    banks = q.all()
+    banks.sort(key=_bank_priority)
+    return banks
+
+
+@router.post("/banks", response_model=BankOut, status_code=status.HTTP_201_CREATED)
+def create_bank(
+    payload: BankCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Registra una nueva entidad bancaria con su logo (SVG/base64/URL)."""
+    code = payload.code.strip().upper()
+    existing = db.query(Bank).filter(Bank.code == code).first()
+    if existing:
+        raise HTTPException(status_code=400, detail=f"Ya existe un banco registrado con el código {code}")
+
+    bank = Bank(
+        code=code,
+        name=payload.name.strip(),
+        logo=payload.logo.strip() if payload.logo else None,
+        is_national=payload.is_national,
+        is_active=True,
+    )
+    db.add(bank)
+    db.commit()
+    db.refresh(bank)
+    return bank
+
+
+@router.put("/banks/{bank_id}", response_model=BankOut)
+def update_bank(
+    bank_id: int,
+    payload: BankUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Actualiza los datos o el logo de una entidad bancaria."""
+    bank = db.query(Bank).filter(Bank.id == bank_id).first()
+    if not bank:
+        raise HTTPException(status_code=404, detail="Entidad bancaria no encontrada")
+
+    update_data = payload.model_dump(exclude_unset=True)
+    if "code" in update_data and update_data["code"]:
+        update_data["code"] = update_data["code"].strip().upper()
+    if "name" in update_data and update_data["name"]:
+        update_data["name"] = update_data["name"].strip()
+    if "logo" in update_data:
+        update_data["logo"] = update_data["logo"].strip() if update_data["logo"] else None
+
+    for key, value in update_data.items():
+        setattr(bank, key, value)
+
+    db.commit()
+    db.refresh(bank)
+    return bank
+
+
+@router.delete("/banks/{bank_id}")
+def delete_bank(
+    bank_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Desactiva lógicamente una entidad bancaria."""
+    bank = db.query(Bank).filter(Bank.id == bank_id).first()
+    if not bank:
+        raise HTTPException(status_code=404, detail="Entidad bancaria no encontrada")
+    bank.is_active = False
+    db.commit()
+    return {"message": "Entidad bancaria desactivada con éxito", "id": bank_id}
 
 
 # ==========================================

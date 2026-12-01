@@ -8,6 +8,7 @@ class VehicleBase(BaseModel):
     brand: Optional[str] = None
     model: Optional[str] = None
     mtc_authorization: Optional[str] = Field(None, description="Certificado de habilitación MTC")
+    tuce: Optional[str] = Field(None, description="Tarjeta Única de Circulación Electrónica (TUCE)")
 
 class VehicleCreate(VehicleBase):
     pass
@@ -18,6 +19,7 @@ class VehicleUpdate(BaseModel):
     brand: Optional[str] = None
     model: Optional[str] = None
     mtc_authorization: Optional[str] = None
+    tuce: Optional[str] = None
 
 class VehicleOut(VehicleBase):
     id: int

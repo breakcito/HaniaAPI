@@ -11,6 +11,8 @@ from src.models.user import User
 from src.models.company import Company
 from src.models.despatch import Despatch, DespatchItem
 from src.models.series import CompanySeries
+from src.models.carrier import Carrier
+from src.models.employee import Employee
 from src.schemas.despatch import DespatchCreate, DespatchOut, DespatchVoidRequest, DespatchItemSchema
 from src.services.factos_client import factos_client
 from src.services.facturador.company_link import resolve_factos_company_id, FactosLinkError
@@ -113,7 +115,68 @@ async def create_despatch(
 
     # 4. Certificado vehicular / TUCE
     vehicle_dict = payload.vehicle or {}
-    vehicle_cert = payload.vehicle_certificate or vehicle_dict.get("certificate")
+    vehicle_cert = payload.vehicle_certificate or vehicle_dict.get("tuce") or vehicle_dict.get("certificate")
+
+    # 4.1 Guardar/actualizar transportista y su último N° Registro MTC
+    if payload.carrier and payload.carrier.get("doc_number"):
+        c_ruc = str(payload.carrier.get("doc_number") or "").strip()
+        c_name = str(payload.carrier.get("name") or "").strip()
+        c_mtc = str(payload.carrier.get("mtc") or "").strip().upper() or None
+        if c_ruc and c_name:
+            try:
+                existing_carrier = db.query(Carrier).filter(Carrier.ruc == c_ruc).first()
+                if existing_carrier:
+                    existing_carrier.name = c_name
+                    if c_mtc:
+                        existing_carrier.mtc_registration = c_mtc
+                    existing_carrier.is_active = True
+                    existing_carrier.deleted_at = None
+                    existing_carrier.updated_at = now_peru()
+                else:
+                    db.add(
+                        Carrier(
+                            ruc=c_ruc,
+                            name=c_name,
+                            mtc_registration=c_mtc,
+                            is_default=(c_ruc == "10458976053"),
+                            is_active=True,
+                        )
+                    )
+            except Exception:
+                pass
+
+    # 4.2 Guardar conductor en employees si no existe (o actualizar licencia)
+    if payload.driver and payload.driver.get("doc_number"):
+        d_doc = str(payload.driver.get("doc_number") or "").strip()
+        d_type = str(payload.driver.get("doc_type") or "1").strip()
+        d_name = str(payload.driver.get("name") or "").strip()
+        d_lic = str(payload.driver.get("license") or "").strip().upper() or None
+        if d_doc and d_name:
+            try:
+                existing_driver = db.query(Employee).filter(
+                    Employee.document_number == d_doc
+                ).first()
+                if existing_driver:
+                    if d_lic and existing_driver.license_number != d_lic:
+                        existing_driver.license_number = d_lic
+                    existing_driver.is_active = True
+                    existing_driver.deleted_at = None
+                else:
+                    parts = d_name.split()
+                    first_name = parts[0] if parts else d_name
+                    last_name = " ".join(parts[1:]) if len(parts) > 1 else first_name
+                    db.add(
+                        Employee(
+                            document_type=d_type,
+                            document_number=d_doc,
+                            first_name=first_name[:100],
+                            last_name=last_name[:100],
+                            license_number=d_lic,
+                            is_active=True,
+                        )
+                    )
+            except Exception:
+                pass
 
     now_pe = now_peru()
     new_gre = Despatch(
@@ -139,6 +202,7 @@ async def create_despatch(
         driver=payload.driver,
         vehicle=vehicle_dict,
         vehicle_certificate=vehicle_cert,
+        company_logo=company.logo_url,
         observations=observations,
         is_referential_weight=payload.is_referential_weight,
         related_documents=payload.related_documents,
@@ -216,6 +280,7 @@ async def create_despatch(
         "packages_count": payload.packages_count,
         "is_referential_weight": payload.is_referential_weight,
         "vehicle_certificate": vehicle_cert,
+        "company_logo": company.logo_url,
         "observations": observations,
         "related_documents": factos_rel_docs,
         "recipient": payload.recipient,

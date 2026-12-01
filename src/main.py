@@ -8,14 +8,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from contextlib import asynccontextmanager
-import threading
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 import logging
 
 from src.core.config import settings
-from src.core.database import warm_db_pool
-from src.services.init_db import init_db
 from src.api.auth import router as auth_router
 from src.api.companies import router as companies_router
 from src.api.documents import router as documents_router
@@ -35,20 +34,13 @@ from src.api.purchases import router as purchases_router
 from src.api.establishments import router as establishments_router
 from src.api.recipients import router as recipients_router
 from src.api.mills import router as mills_router
+from src.api.carriers import router as carriers_router
 logger = logging.getLogger("hania_api")
-
-
-def _background_startup():
-    try:
-        warm_db_pool(4)
-    except Exception as e:
-        logger.warning(f"Error calentando pool de BD: {e}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Iniciando aplicación Hania API y calentando pool de conexiones...")
-    threading.Thread(target=_background_startup, daemon=True).start()
+    logger.info("Iniciando aplicación Hania API...")
     yield
     close_all_sse_streams()
     logger.info("Finalizando Hania API...")
@@ -60,13 +52,47 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Configuración de CORS para permitir solicitudes desde el frontend Vite (puerto 5173 / localhost / producción)
+
+def _cors_headers(request: Request) -> dict:
+    origin = request.headers.get("origin") or "*"
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Credentials": "true",
+        "Access-Control-Allow-Methods": "*",
+        "Access-Control-Allow-Headers": "*",
+    }
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    messages = []
+    for err in exc.errors():
+        loc = [str(x) for x in err.get("loc", []) if x not in ("body", "query", "path")]
+        field = ".".join(loc) if loc else "campo"
+        msg = err.get("msg", "valor inválido")
+        messages.append(f"{field}: {msg}")
+    detail = " | ".join(messages) if messages else "Los datos enviados no son válidos."
+    return JSONResponse(status_code=422, content={"detail": detail}, headers=_cors_headers(request))
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception(f"Error no controlado en {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Error interno al procesar la solicitud. Intente nuevamente."},
+        headers=_cors_headers(request),
+    )
+
+
+# CORS completamente permisivo (deshabilita bloqueos CORS en cualquier origen, incluso en errores)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=".*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 # Rutas bajo el prefijo /api
@@ -89,6 +115,7 @@ app.include_router(purchases_router, prefix="/api")
 app.include_router(establishments_router, prefix="/api")
 app.include_router(recipients_router, prefix="/api")
 app.include_router(mills_router, prefix="/api")
+app.include_router(carriers_router, prefix="/api")
 
 @app.get("/health")
 @app.get("/api/health")

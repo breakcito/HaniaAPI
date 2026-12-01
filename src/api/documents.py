@@ -158,16 +158,39 @@ async def create_document(
         base_corr = series_record.correlative_current if series_record else 0
         correlative = max(base_corr, max_corr) + 1
 
-    # 2. Calcular totales a partir de los ítems (sin auto-guardar en catálogo de productos)
-    total_taxable = Decimal("0.00")
-    total_igv = Decimal("0.00")
-    total_doc = Decimal("0.00")
+    # 2. Calcular totales a partir de los ítems SIN redondeo intermedio (precisión completa)
+    total_taxable = Decimal("0")
+    total_exonerated = Decimal("0")
+    total_unaffected = Decimal("0")
+    total_exportation = Decimal("0")
+    total_free = Decimal("0")
+    total_igv = Decimal("0")
+    total_doc = Decimal("0")
+
+    FREE_IGV_TYPES = {"11", "12", "13", "14", "15", "16", "21", "31", "32", "33", "34", "35", "36", "37"}
 
     items_to_create = list(payload.items)
     for it in payload.items:
-        total_taxable += it.unit_value * it.quantity
-        total_igv += it.igv_amount
-        total_doc += it.total
+        item_base = Decimal(str(it.unit_value)) * Decimal(str(it.quantity))
+        igv_t = (it.igv_type or "10").strip()
+        if igv_t in ("10", "17"):
+            total_taxable += item_base
+        elif igv_t == "20":
+            total_exonerated += item_base
+        elif igv_t == "30":
+            total_unaffected += item_base
+        elif igv_t == "40":
+            total_exportation += item_base
+        elif igv_t in FREE_IGV_TYPES:
+            total_free += item_base
+        else:
+            total_taxable += item_base
+
+    if total_taxable > Decimal("0"):
+        total_igv = total_taxable * Decimal("0.18")
+    else:
+        total_igv = Decimal("0")
+    total_doc = total_taxable + total_exonerated + total_unaffected + total_exportation + total_igv
 
     # 3. Guardar/actualizar cliente en la libreta si no existía (directorio corporativo)
     existing_client = db.query(Client.id).filter(
@@ -198,6 +221,8 @@ async def create_document(
     cuentas_bancarias_list = [
         {
             "banco": ba.bank.name if ba.bank else "Banco",
+            "codigo": ba.bank.code if ba.bank else "",
+            "logo": ba.bank.logo if ba.bank and getattr(ba.bank, "logo", None) else "",
             "numero_cuenta": ba.account_number,
             "cci": ba.cci_number or "",
             "moneda": ba.currency,
@@ -207,28 +232,37 @@ async def create_document(
     pie_pagina_data = payload.pie_pagina or {}
     if cuentas_bancarias_list and "cuentas_bancarias" not in pie_pagina_data:
         pie_pagina_data["cuentas_bancarias"] = cuentas_bancarias_list
+    elif isinstance(pie_pagina_data.get("cuentas_bancarias"), list) and cuentas_bancarias_list:
+        logo_by_account = {c["numero_cuenta"]: c["logo"] for c in cuentas_bancarias_list if c.get("logo")}
+        for cb in pie_pagina_data["cuentas_bancarias"]:
+            if isinstance(cb, dict) and not cb.get("logo"):
+                acc_num = cb.get("numero_cuenta") or cb.get("account_number")
+                if acc_num in logo_by_account:
+                    cb["logo"] = logo_by_account[acc_num]
 
     # 6. Manejo de Anticipos y deducción sobre base imponible / IGV / total
     is_advance = payload.is_advance
     has_deductions = bool(payload.applied_advances)
 
     if payload.applied_advances:
-        adv_total_sum = sum((adv.amount for adv in payload.applied_advances), Decimal("0.00"))
-        if total_igv > Decimal("0.00"):
-            adv_base_sum = (adv_total_sum / Decimal("1.18")).quantize(Decimal("0.01"))
-            adv_igv_sum = adv_total_sum - adv_base_sum
+        adv_total_sum = sum((Decimal(str(adv.amount)) for adv in payload.applied_advances), Decimal("0"))
+        if total_igv > Decimal("0"):
+            adv_base_sum = adv_total_sum / Decimal("1.18")
         else:
             adv_base_sum = adv_total_sum
-            adv_igv_sum = Decimal("0.00")
 
-        # Si el frontend envió los ítems por su valor bruto sin descontar el anticipo en total_doc, descontamos aquí:
+        # Descontar anticipo sobre base sin redondeo intermedio y recalcular IGV y total desde esa base exacta
         if total_doc >= adv_total_sum:
-            total_taxable = max(Decimal("0.00"), total_taxable - adv_base_sum)
-            total_igv = max(Decimal("0.00"), total_igv - adv_igv_sum)
-            total_doc = max(Decimal("0.00"), total_doc - adv_total_sum)
+            total_taxable = max(Decimal("0"), total_taxable - adv_base_sum)
+            total_igv = (total_taxable * Decimal("0.18")) if total_igv > Decimal("0") else Decimal("0")
+            total_doc = total_taxable + total_exonerated + total_unaffected + total_exportation + total_igv
 
     advance_total = total_doc if is_advance else Decimal("0.00")
     advance_balance = total_doc if is_advance else Decimal("0.00")
+
+    detraction_dict = payload.detraction.model_dump(mode="json") if payload.detraction else None
+    if detraction_dict and detraction_dict.get("amount") is not None:
+        detraction_dict["amount"] = float(round(float(detraction_dict["amount"])))
 
     now_pe = now_peru()
     new_doc = Document(
@@ -244,7 +278,7 @@ async def create_document(
         currency=payload.currency,
         payment_method=payload.payment_method,
         installments=[i.model_dump(mode="json") for i in payload.installments] if payload.installments else None,
-        detraction=payload.detraction.model_dump(mode="json") if payload.detraction else None,
+        detraction=detraction_dict,
         retention=payload.retention,
         prepayments=payload.prepayments,
         related_documents=payload.related_documents,
@@ -252,6 +286,7 @@ async def create_document(
         observations=observations,
         purchase_order=purchase_order,
         pie_pagina=pie_pagina_data,
+        company_logo=company.logo_url,
         is_advance=is_advance,
         advance_total=advance_total,
         advance_balance=advance_balance,
@@ -273,11 +308,15 @@ async def create_document(
     db.flush()
 
     created_items = []
+    advance_suffix = "****Pago Anticipado***"
     for it in items_to_create:
+        desc = (it.description or "").strip()
+        if is_advance and advance_suffix not in desc:
+            desc = f"{desc} {advance_suffix}".strip()
         doc_item = DocumentItem(
             document_id=new_doc.id,
             internal_code=it.internal_code,
-            description=it.description,
+            description=desc,
             unit_code=it.unit_code,
             quantity=it.quantity,
             unit_value=it.unit_value,
@@ -370,12 +409,12 @@ async def create_document(
         "series": series,
         "correlative": correlative,
         "issue_date": str(payload.issue_date),
-        "issue_time": payload.issue_time or "12:00:00",
+        "issue_time": new_doc.issue_time,
         "due_date": str(payload.due_date) if payload.due_date else None,
         "currency": payload.currency,
         "payment_method": payload.payment_method.lower(),
         "installments": [i.model_dump(mode="json") for i in payload.installments] if payload.installments else None,
-        "detraction": payload.detraction.model_dump(mode="json") if payload.detraction else None,
+        "detraction": detraction_dict,
         "retention": payload.retention,
         "prepayments": payload.prepayments,
         "related_documents": payload.related_documents,
@@ -383,6 +422,7 @@ async def create_document(
         "plate_number": payload.plate_number,
         "observations": observations,
         "pie_pagina": pie_pagina_data,
+        "company_logo": company.logo_url,
         "is_advance": is_advance,
         "applied_advances": applied_advances_for_factos if applied_advances_for_factos else None,
         "note": payload.note.model_dump() if payload.note else None,
@@ -395,10 +435,10 @@ async def create_document(
         },
         "totals": {
             "taxable": float(total_taxable),
-            "unaffected": 0.0,
-            "exonerated": 0.0,
-            "free": 0.0,
-            "exportation": 0.0,
+            "unaffected": float(total_unaffected),
+            "exonerated": float(total_exonerated),
+            "free": float(total_free),
+            "exportation": float(total_exportation),
             "igv": float(total_igv),
             "icbper": 0.0,
             "discount": 0.0,
@@ -416,7 +456,7 @@ async def create_document(
                 "igv_amount": float(it.igv_amount),
                 "total": float(it.total),
             }
-            for it in payload.items
+            for it in created_items
         ],
     }
 

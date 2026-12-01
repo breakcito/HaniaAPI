@@ -2,10 +2,26 @@ from typing import Optional
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict
 
+class BankCreate(BaseModel):
+    code: str
+    name: str
+    logo: Optional[str] = None
+    is_national: bool = False
+
+
+class BankUpdate(BaseModel):
+    code: Optional[str] = None
+    name: Optional[str] = None
+    logo: Optional[str] = None
+    is_national: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
 class BankOut(BaseModel):
     id: int
     code: str
     name: str
+    logo: Optional[str] = None
     is_national: bool = False
     is_active: bool
 

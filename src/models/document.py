@@ -51,6 +51,7 @@ class Document(Base):
     observations = Column(Text, nullable=True)
     purchase_order = Column(String(50), nullable=True)
     pie_pagina = Column(JSON, nullable=True)
+    company_logo = Column(Text, nullable=True) # Snapshot base64 del logo de la empresa al momento de emitir
     is_advance = Column(Boolean, default=False, nullable=False, index=True)
     advance_total = Column(Numeric(18, 6), default=0.00, nullable=False)
     advance_balance = Column(Numeric(18, 6), default=0.00, nullable=False)

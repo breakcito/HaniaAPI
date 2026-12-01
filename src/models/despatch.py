@@ -48,6 +48,7 @@ class Despatch(Base):
     driver = Column(JSON, nullable=True) # {doc_type, doc_number, name, license}
     vehicle = Column(JSON, nullable=True) # {plate, secondary_plate} (contrato Factos)
     vehicle_certificate = Column(String(100), nullable=True) # TUCE o Certificado Vehicular
+    company_logo = Column(Text, nullable=True) # Snapshot base64 del logo de la empresa al momento de emitir
     observations = Column(Text, nullable=True)
     is_referential_weight = Column(Boolean, default=False, nullable=False)
     related_documents = Column(JSON, nullable=True) # Facturas de compras asociadas

@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from src.core.deps import get_current_user
 from src.models.user import User
 from src.services.factos_client import factos_client
+from src.services.facturador.responses import sanitize_error_text
 
 router = APIRouter(prefix="/services", tags=["Servicios Auxiliares SUNAT / RENIEC"])
 
@@ -18,7 +19,7 @@ async def lookup_ruc(
     if result.get("error"):
         raise HTTPException(
             status_code=result.get("status_code", 400),
-            detail=result.get("message", "No se pudo consultar el RUC en SUNAT"),
+            detail=sanitize_error_text(result.get("message"), "No se pudo consultar el RUC en SUNAT"),
         )
     return result
 
@@ -35,7 +36,7 @@ async def lookup_dni(
     if result.get("error"):
         raise HTTPException(
             status_code=result.get("status_code", 400),
-            detail=result.get("message", "No se pudo consultar el DNI en RENIEC"),
+            detail=sanitize_error_text(result.get("message"), "No se pudo consultar el DNI en RENIEC"),
         )
     return result
 
