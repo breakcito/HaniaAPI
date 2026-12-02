@@ -83,21 +83,45 @@ async def try_auto_link(db: Session, company: Company) -> Optional[str]:
     return company.facturador_company_id
 
 
+async def sync_company_to_haniafacs(
+    company: Company, haniafacs_company_id: str
+) -> None:
+    """Sincroniza los datos fiscales de la empresa de Hania hacia Haniafacs."""
+    est_code = (company.establishment_code or "0000").strip()[:4].zfill(4)
+    payload: Dict[str, Any] = {
+        "business_name": company.business_name,
+        "trademark_name": None,
+        "address": company.address,
+        "ubigeo": company.ubigeo,
+        "department": company.department,
+        "province": company.province,
+        "district": company.district,
+        "establishment_code": est_code,
+    }
+    await facturador_gateway.update_company(str(haniafacs_company_id), payload)
+
+
 async def resolve_haniafacs_company_id(
     db: Session, company: Company, is_test_mode: bool
 ) -> str:
     """Determina con qué empresa de Haniafacs se debe emitir el comprobante/guía."""
     if is_test_mode:
         if not company.is_production and company.facturador_company_id:
-            return company.facturador_company_id
-        return await get_test_company_id()
+            haniafacs_id = company.facturador_company_id
+        else:
+            haniafacs_id = await get_test_company_id()
+            if not company.is_production and not company.facturador_company_id:
+                company.facturador_company_id = haniafacs_id
+                db.commit()
+    else:
+        haniafacs_id = await try_auto_link(db, company)
+        if not haniafacs_id:
+            raise HaniafacsLinkError(
+                f"La empresa {company.business_name} (RUC {company.ruc}) aún no está habilitada para facturar. "
+                "Regístrela en el facturador desde Empresas → 'Habilitar facturación' con su usuario SOL y certificado digital."
+            )
 
-    haniafacs_id = await try_auto_link(db, company)
-    if not haniafacs_id:
-        raise HaniafacsLinkError(
-            f"La empresa {company.business_name} (RUC {company.ruc}) aún no está habilitada para facturar. "
-            "Regístrela en el facturador desde Empresas → 'Habilitar facturación' con su usuario SOL y certificado digital."
-        )
+    await sync_company_to_haniafacs(company, haniafacs_id)
     return haniafacs_id
 
 

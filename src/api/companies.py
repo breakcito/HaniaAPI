@@ -12,6 +12,7 @@ from src.services.facturador.client import facturador_gateway
 from src.services.facturador.company_link import (
     try_auto_link,
     register_company,
+    sync_company_to_haniafacs,
     HaniafacsLinkError,
 )
 from fastapi import UploadFile, File, Form
@@ -187,7 +188,7 @@ async def enable_company_in_facturador(
 
 
 @router.put("/{company_id}", response_model=CompanyOut)
-def update_company(
+async def update_company(
     company_id: int,
     payload: CompanyUpdate,
     db: Session = Depends(get_db),
@@ -204,6 +205,15 @@ def update_company(
     company.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(company)
+
+    # Sincronizar cambios fiscales con Haniafacs si la empresa está vinculada (o auto-vincular si corresponde)
+    try:
+        haniafacs_id = company.facturador_company_id or await try_auto_link(db, company)
+        if haniafacs_id:
+            await sync_company_to_haniafacs(company, haniafacs_id)
+            db.refresh(company)
+    except Exception:
+        pass
 
     return company
 

@@ -21,7 +21,7 @@ class DespatchCreate(BaseModel):
     correlative: Optional[int] = None
     
     issue_date: str # YYYY-MM-DD
-    issue_time: Optional[str] = "12:00:00"
+    issue_time: Optional[str] = None
     transfer_date: str # YYYY-MM-DD
     delivery_date: Optional[str] = None # Distinguir fecha de entrega al transportista
     

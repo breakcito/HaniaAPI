@@ -68,7 +68,7 @@ class DocumentCreate(BaseModel):
     correlative: Optional[int] = None # Si es null, auto-generar siguiente correlativo
     
     issue_date: str # YYYY-MM-DD
-    issue_time: Optional[str] = "12:00:00"
+    issue_time: Optional[str] = None
     due_date: Optional[str] = None
     currency: str = "PEN" # PEN, USD
     
