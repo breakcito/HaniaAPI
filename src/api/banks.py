@@ -190,8 +190,12 @@ def create_bank_account(
     )
     db.add(new_account)
     db.commit()
-    db.refresh(new_account)
-    return new_account
+    return (
+        db.query(BankAccount)
+        .options(joinedload(BankAccount.bank))
+        .filter(BankAccount.id == new_account.id)
+        .first()
+    )
 
 
 @router.put("/bank-accounts/{account_id}", response_model=BankAccountOut)
@@ -220,8 +224,12 @@ def update_bank_account(
 
     account.updated_at = datetime.now(timezone.utc)
     db.commit()
-    db.refresh(account)
-    return account
+    return (
+        db.query(BankAccount)
+        .options(joinedload(BankAccount.bank))
+        .filter(BankAccount.id == account.id)
+        .first()
+    )
 
 
 @router.delete("/bank-accounts/{account_id}")
