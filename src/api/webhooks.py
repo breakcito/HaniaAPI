@@ -15,7 +15,11 @@ from src.schemas.document import DocumentOut
 from src.schemas.despatch import DespatchOut
 
 logger = logging.getLogger("webhook_receiver")
-router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+WEBHOOK_PREFIX = "/webhooks"
+WEBHOOK_ENDPOINT = "/haniafacs"
+WEBHOOK_FULL_PATH = f"/api{WEBHOOK_PREFIX}{WEBHOOK_ENDPOINT}"
+
+router = APIRouter(prefix=WEBHOOK_PREFIX, tags=["Webhooks"])
 
 _sse_subscribers: Set[asyncio.Queue] = set()
 _shutting_down: bool = False
@@ -80,7 +84,7 @@ async def stream_webhook_updates(request: Request):
     )
 
 
-@router.post("/haniafacs", status_code=status.HTTP_200_OK)
+@router.post(WEBHOOK_ENDPOINT, status_code=status.HTTP_200_OK)
 async def receive_haniafacs_webhook(
     request: Request,
     db: Session = Depends(get_db),

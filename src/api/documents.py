@@ -27,6 +27,10 @@ from src.services.facturador.responses import (
     file_urls,
     raise_haniafacs_error,
 )
+from src.services.facturador.sync import (
+    sync_document_status_from_facturador,
+    FacturadorSyncError,
+)
 
 router = APIRouter(prefix="/documents", tags=["Comprobantes Electrónicos"])
 
@@ -641,39 +645,10 @@ async def sync_document_status(
     if not doc:
         raise HTTPException(status_code=404, detail="Comprobante no encontrado")
 
-    if not doc.facturador_document_id:
-        return doc
-
-    res = await haniafacs_client.get_document(doc.facturador_document_id)
-    if res.get("error"):
-        raise HTTPException(
-            status_code=502,
-            detail=res.get("message", "No se pudo consultar el estado en Haniafacs"),
-        )
-
-    data = res.get("data", {})
-    if data:
-        haniafacs_status = data.get("status")
-        if haniafacs_status:
-            doc.status = map_status(haniafacs_status)
-        sunat_info = data.get("sunat") or {}
-        if data.get("sunat_code") or sunat_info.get("code"):
-            doc.sunat_code = str(data.get("sunat_code") or sunat_info.get("code"))
-        if data.get("sunat_description") or sunat_info.get("description"):
-            doc.sunat_description = data.get("sunat_description") or sunat_info.get(
-                "description"
-            )
-        if data.get("sunat_notes") or sunat_info.get("notes"):
-            doc.sunat_notes = data.get("sunat_notes") or sunat_info.get("notes")
-        links = data.get("links") or {}
-        if links.get("pdf"):
-            doc.pdf_url = links["pdf"]
-        if links.get("xml"):
-            doc.xml_url = links["xml"]
-        if links.get("cdr"):
-            doc.cdr_url = links["cdr"]
-        db.commit()
-        db.refresh(doc)
+    try:
+        await sync_document_status_from_facturador(db, doc, raise_on_error=True)
+    except FacturadorSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
     return doc
 

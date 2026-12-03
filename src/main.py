@@ -8,6 +8,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,7 +27,11 @@ from src.api.dashboard import router as dashboard_router
 from src.api.banks import router as banks_router
 from src.api.series import router as series_router
 from src.api.catalogs import router as catalogs_router
-from src.api.webhooks import router as webhooks_router, close_all_sse_streams
+from src.api.webhooks import (
+    router as webhooks_router,
+    close_all_sse_streams,
+    WEBHOOK_FULL_PATH,
+)
 from src.api.reports import router as reports_router
 from src.api.employees import router as employees_router
 from src.api.vehicles import router as vehicles_router
@@ -41,6 +46,15 @@ logger = logging.getLogger("hania_api")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Iniciando aplicación Hania API...")
+    if settings.HANIA_WEBHOOK_URL:
+        parsed_path = urlparse(settings.HANIA_WEBHOOK_URL).path.rstrip("/")
+        if parsed_path != WEBHOOK_FULL_PATH:
+            logger.warning(
+                "HANIA_WEBHOOK_URL apunta a '%s', pero el receptor real está en '%s'; "
+                "los estados de SUNAT NO llegarán al cliente.",
+                parsed_path or "/",
+                WEBHOOK_FULL_PATH,
+            )
     yield
     close_all_sse_streams()
     logger.info("Finalizando Hania API...")

@@ -86,7 +86,7 @@ async def try_auto_link(db: Session, company: Company) -> Optional[str]:
 async def sync_company_to_haniafacs(
     company: Company, haniafacs_company_id: str
 ) -> None:
-    """Sincroniza los datos fiscales de la empresa de Hania hacia Haniafacs."""
+    """Sincroniza los datos fiscales y el webhook de la empresa de Hania hacia Haniafacs."""
     est_code = (company.establishment_code or "0000").strip()[:4].zfill(4)
     payload: Dict[str, Any] = {
         "business_name": company.business_name,
@@ -97,6 +97,7 @@ async def sync_company_to_haniafacs(
         "province": company.province,
         "district": company.district,
         "establishment_code": est_code,
+        **_webhook_fields(),
     }
     await facturador_gateway.update_company(str(haniafacs_company_id), payload)
 
