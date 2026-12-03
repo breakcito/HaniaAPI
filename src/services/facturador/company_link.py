@@ -9,7 +9,9 @@ Reglas:
 """
 
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 from sqlalchemy.orm import Session
+from src.api.webhooks import WEBHOOK_FULL_PATH
 from src.core.config import settings
 from src.models.company import Company
 from src.services.facturador.client import facturador_gateway
@@ -19,10 +21,22 @@ class HaniafacsLinkError(Exception):
     """La empresa no puede emitir porque no está registrada/vinculada en Haniafacs."""
 
 
+def build_webhook_url(raw_url: str) -> Optional[str]:
+    """Construye la URL oficial del webhook usando scheme://host + WEBHOOK_FULL_PATH."""
+    raw = (raw_url or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}{WEBHOOK_FULL_PATH}"
+
+
 def _webhook_fields() -> Dict[str, Any]:
     fields: Dict[str, Any] = {}
-    if settings.HANIA_WEBHOOK_URL:
-        fields["webhook_url"] = settings.HANIA_WEBHOOK_URL
+    webhook_url = build_webhook_url(settings.HANIA_WEBHOOK_URL)
+    if webhook_url:
+        fields["webhook_url"] = webhook_url
         if settings.WEBHOOK_SECRET:
             fields["webhook_secret"] = settings.WEBHOOK_SECRET
     return fields

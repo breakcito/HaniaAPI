@@ -7,6 +7,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+import asyncio
+import os
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 from fastapi import FastAPI, Request
@@ -40,24 +42,53 @@ from src.api.establishments import router as establishments_router
 from src.api.recipients import router as recipients_router
 from src.api.mills import router as mills_router
 from src.api.carriers import router as carriers_router
+from src.services.facturador.sweep import sweep_stuck_documents
 logger = logging.getLogger("hania_api")
+
+
+async def _document_sweep_loop(interval_seconds: int) -> None:
+    """Ejecuta periódicamente el barrido de comprobantes estancados sin bloquear la app."""
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            await sweep_stuck_documents()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error inesperado en el barrido automático de comprobantes.")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Iniciando aplicación Hania API...")
     if settings.HANIA_WEBHOOK_URL:
-        parsed_path = urlparse(settings.HANIA_WEBHOOK_URL).path.rstrip("/")
-        if parsed_path != WEBHOOK_FULL_PATH:
+        parsed = urlparse(settings.HANIA_WEBHOOK_URL.strip())
+        parsed_path = parsed.path.rstrip("/")
+        if parsed_path and parsed_path != WEBHOOK_FULL_PATH:
             logger.warning(
-                "HANIA_WEBHOOK_URL apunta a '%s', pero el receptor real está en '%s'; "
-                "los estados de SUNAT NO llegarán al cliente.",
-                parsed_path or "/",
+                "HANIA_WEBHOOK_URL incluye path '%s' distinto al receptor '%s'; "
+                "se normalizará automáticamente usando el host + '%s'.",
+                parsed_path,
+                WEBHOOK_FULL_PATH,
                 WEBHOOK_FULL_PATH,
             )
-    yield
-    close_all_sse_streams()
-    logger.info("Finalizando Hania API...")
+
+    interval_seconds = max(10, int(os.getenv("SYNC_INTERVAL_SECONDS", "60")))
+    sweep_task = asyncio.create_task(_document_sweep_loop(interval_seconds))
+    logger.info(
+        "Barrido automático de comprobantes activo cada %d segundos.",
+        interval_seconds,
+    )
+    try:
+        yield
+    finally:
+        sweep_task.cancel()
+        try:
+            await sweep_task
+        except asyncio.CancelledError:
+            pass
+        close_all_sse_streams()
+        logger.info("Finalizando Hania API...")
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
