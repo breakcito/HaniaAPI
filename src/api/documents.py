@@ -67,7 +67,11 @@ def list_documents(
     if is_test_mode is not None:
         q = q.filter(Document.is_test_mode == is_test_mode)
     if type_code:
-        q = q.filter(Document.type_code == type_code)
+        codes = [c.strip() for c in type_code.split(",") if c.strip()]
+        if len(codes) == 1:
+            q = q.filter(Document.type_code == codes[0])
+        elif len(codes) > 1:
+            q = q.filter(Document.type_code.in_(codes))
     if series:
         q = q.filter(Document.series == series.upper())
     if status:
@@ -532,6 +536,7 @@ async def create_document(
         "is_test": payload.is_test_mode,
         "type_code": payload.type_code,
         "operation_type": payload.operation_type,
+        "establishment_code": (company.establishment_code or "0000").strip()[:4].zfill(4),
         "series": series,
         "correlative": correlative,
         "issue_date": str(payload.issue_date),

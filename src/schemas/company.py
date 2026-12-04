@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import List, Optional
 from pydantic import BaseModel, Field, ConfigDict
 
 class CompanyBase(BaseModel):
@@ -30,6 +30,7 @@ class CompanyUpdate(BaseModel):
     department: Optional[str] = None
     province: Optional[str] = None
     district: Optional[str] = None
+    establishment_code: Optional[str] = None
     sol_user: Optional[str] = None
     detraction_percent_default: Optional[Decimal] = None
     phone: Optional[str] = None
@@ -39,9 +40,18 @@ class CompanyUpdate(BaseModel):
     is_production: Optional[bool] = None
     is_active: Optional[bool] = None
 
+class CompanyFacturadorSettingsUpdate(BaseModel):
+    webhook_url: Optional[str] = None
+    webhook_secret: Optional[str] = None
+    email_notifications_active: Optional[bool] = None
+    send_to_client_email: Optional[bool] = None
+    mail_from_name: Optional[str] = None
+    company_copy_emails: Optional[List[str]] = None
+
 class CompanyOut(CompanyBase):
     id: int
     facturador_company_id: Optional[str] = None
+    facturador_configured: Optional[bool] = None
     is_matrix: bool
     is_production: bool
     is_active: bool

@@ -7,9 +7,42 @@ from src.core.datetime_peru import now_peru
 from src.core.deps import get_current_user
 from src.models.user import User
 from src.models.establishment import Establishment
+from src.models.company import Company
+from src.services.facturador.company_link import sync_company_to_haniafacs, try_auto_link
 from src.schemas.establishment import EstablishmentCreate, EstablishmentUpdate, EstablishmentOut
 
 router = APIRouter(prefix="/establishments", tags=["Establecimientos y Locales Anexos"])
+
+
+async def _sync_company_establishment_code(db: Session, entity_type: str, entity_id: int) -> None:
+    """Hania es la fuente de los establecimientos: el código SUNAT del establecimiento principal
+    de la empresa se guarda en la empresa y se replica a Haniafacs (cbc:AddressTypeCode del XML)."""
+    if entity_type != "company":
+        return
+    company = db.query(Company).filter(Company.id == entity_id).first()
+    if not company:
+        return
+    primary = (
+        db.query(Establishment)
+        .filter(
+            Establishment.entity_type == "company",
+            Establishment.entity_id == entity_id,
+            Establishment.is_active == True,
+            Establishment.is_primary == True,
+        )
+        .first()
+    )
+    code = ((primary.code if primary else None) or "0000").strip()[:4].zfill(4)
+    if company.establishment_code != code:
+        company.establishment_code = code
+        db.commit()
+    try:
+        haniafacs_id = await try_auto_link(db, company)
+        if haniafacs_id:
+            await sync_company_to_haniafacs(company, haniafacs_id)
+    except Exception:
+        pass
+
 
 @router.get("", response_model=List[EstablishmentOut])
 def list_establishments(
@@ -40,7 +73,7 @@ def get_establishment(
     return est
 
 @router.post("", response_model=EstablishmentOut, status_code=status.HTTP_201_CREATED)
-def create_establishment(
+async def create_establishment(
     payload: EstablishmentCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -69,10 +102,12 @@ def create_establishment(
     db.add(est)
     db.commit()
     db.refresh(est)
+    await _sync_company_establishment_code(db, est.entity_type, est.entity_id)
+    db.refresh(est)
     return est
 
 @router.put("/{establishment_id}", response_model=EstablishmentOut)
-def update_establishment(
+async def update_establishment(
     establishment_id: int,
     payload: EstablishmentUpdate,
     db: Session = Depends(get_db),
@@ -100,10 +135,12 @@ def update_establishment(
 
     db.commit()
     db.refresh(est)
+    await _sync_company_establishment_code(db, est.entity_type, est.entity_id)
+    db.refresh(est)
     return est
 
 @router.delete("/{establishment_id}", status_code=status.HTTP_200_OK)
-def delete_establishment(
+async def delete_establishment(
     establishment_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -115,4 +152,5 @@ def delete_establishment(
     est.is_active = False
     est.deleted_at = now_peru()
     db.commit()
+    await _sync_company_establishment_code(db, est.entity_type, est.entity_id)
     return {"message": "Establecimiento desactivado correctamente", "id": establishment_id}

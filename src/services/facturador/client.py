@@ -191,6 +191,23 @@ class FacturadorClient:
             files={"certificate": (filename, certificate)},
         )
 
+    async def update_company_with_certificate(
+        self, company_id: str, data: Dict[str, Any], certificate: bytes, filename: str
+    ) -> Dict[str, Any]:
+        """Actualiza una empresa en el Facturador incluyendo su certificado digital (multipart + _method=PUT)."""
+        form = {
+            k: ("1" if v is True else "0" if v is False else str(v))
+            for k, v in data.items()
+            if v is not None
+        }
+        form["_method"] = "PUT"
+        return await self.request(
+            "POST",
+            f"companies/{company_id}",
+            form_data=form,
+            files={"certificate": (filename, certificate)},
+        )
+
     async def update_company(
         self, company_id: str, data: Dict[str, Any]
     ) -> Dict[str, Any]:
