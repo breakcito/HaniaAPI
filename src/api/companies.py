@@ -15,6 +15,11 @@ from src.schemas.company import (
 )
 from src.core.config import settings
 from src.services.facturador.client import facturador_gateway
+from src.services.system_settings import (
+    get_effective_webhook_url,
+    get_effective_webhook_secret,
+    get_effective_email_flags,
+)
 from src.services.facturador.company_link import (
     try_auto_link,
     ensure_company_in_haniafacs,
@@ -211,9 +216,11 @@ async def get_company_facturador_config(
     if not company:
         raise HTTPException(status_code=404, detail="Empresa no encontrada")
 
+    raw_default = get_effective_webhook_url(fallback_base_url=str(request.base_url))
     default_webhook_url = (
-        build_webhook_url(settings.HANIA_WEBHOOK_URL or str(request.base_url)) or ""
+        build_webhook_url(raw_default) or raw_default or ""
     )
+    email_flags = get_effective_email_flags()
 
     base_info = {
         "linked": False,
@@ -229,10 +236,10 @@ async def get_company_facturador_config(
         "has_certificate": False,
         "is_production": company.is_production,
         "webhook_url": default_webhook_url,
-        "webhook_secret": settings.WEBHOOK_SECRET or "",
+        "webhook_secret": get_effective_webhook_secret() or "",
         "default_webhook_url": default_webhook_url,
-        "email_notifications_active": True,
-        "send_to_client_email": True,
+        "email_notifications_active": email_flags["email_notifications_active"],
+        "send_to_client_email": email_flags["send_to_client_email"],
         "mail_from_name": company.business_name or "",
         "company_copy_emails": [],
     }

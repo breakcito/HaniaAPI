@@ -8,6 +8,7 @@ import httpx
 import logging
 from typing import Optional, Dict, Any, List
 from src.core.config import settings
+from src.services.system_settings import get_effective_api_key
 
 logger = logging.getLogger("facturador_gateway")
 
@@ -27,7 +28,7 @@ def _json_default(o):
 class FacturadorClient:
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
         self.base_url = (base_url or settings.API_FACTURADOR_URL).rstrip("/")
-        self.api_key = api_key or settings.API_KEY_FACTURADOR
+        self._explicit_api_key = api_key
         self._client: Optional[httpx.AsyncClient] = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -43,9 +44,10 @@ class FacturadorClient:
         # En multipart httpx define el Content-Type con su boundary
         if not is_multipart:
             headers["Content-Type"] = "application/json"
-        if self.api_key:
-            headers["X-API-KEY"] = self.api_key
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        effective_key = (self._explicit_api_key or get_effective_api_key() or "").strip()
+        if effective_key:
+            headers["X-API-KEY"] = effective_key
+            headers["Authorization"] = f"Bearer {effective_key}"
         return headers
 
     async def request(

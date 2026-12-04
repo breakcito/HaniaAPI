@@ -15,6 +15,11 @@ from src.api.webhooks import WEBHOOK_FULL_PATH
 from src.core.config import settings
 from src.models.company import Company
 from src.services.facturador.client import facturador_gateway
+from src.services.system_settings import (
+    get_effective_webhook_url,
+    get_effective_webhook_secret,
+    get_effective_email_flags,
+)
 
 
 class HaniafacsLinkError(Exception):
@@ -34,14 +39,18 @@ def build_webhook_url(raw_url: str) -> Optional[str]:
 
 def _webhook_fields(fallback_base_url: Optional[str] = None) -> Dict[str, Any]:
     fields: Dict[str, Any] = {}
-    webhook_url = build_webhook_url(
-        settings.HANIA_WEBHOOK_URL or (fallback_base_url or "")
-    )
+    raw_url = get_effective_webhook_url(fallback_base_url=fallback_base_url)
+    webhook_url = build_webhook_url(raw_url) or (raw_url if raw_url.startswith("http") else None)
     if webhook_url:
         fields["webhook_url"] = webhook_url
-        if settings.WEBHOOK_SECRET:
-            fields["webhook_secret"] = settings.WEBHOOK_SECRET
+    secret = get_effective_webhook_secret()
+    if secret:
+        fields["webhook_secret"] = secret
     return fields
+
+
+def _global_email_fields() -> Dict[str, bool]:
+    return get_effective_email_flags()
 
 
 async def _ensure_webhook(
@@ -50,11 +59,16 @@ async def _ensure_webhook(
 ) -> None:
     """Apunta el webhook de la empresa en Haniafacs hacia Hania (si está configurado)."""
     fields = _webhook_fields(fallback_base_url)
-    if fields and haniafacs_company.get("webhook_url") != fields["webhook_url"]:
+    if fields.get("webhook_url") and haniafacs_company.get("webhook_url") != fields["webhook_url"]:
         await facturador_gateway.update_company(str(haniafacs_company["id"]), fields)
 
 
 _CACHED_TEST_COMPANY_ID: Optional[str] = None
+
+
+def reset_test_company_cache() -> None:
+    global _CACHED_TEST_COMPANY_ID
+    _CACHED_TEST_COMPANY_ID = None
 
 
 async def get_test_company_id(
@@ -185,6 +199,7 @@ async def ensure_company_in_haniafacs(
         "establishment_code": est_code,
         "is_production": company.is_production,
         **_webhook_fields(fallback_base_url),
+        **_global_email_fields(),
     }
     res = await facturador_gateway.create_company(payload)
     if not res.get("error") and isinstance(res.get("data"), dict) and res["data"].get("id"):
@@ -324,6 +339,7 @@ async def register_company(
             "ruc": company.ruc,
             **base_data,
             **_webhook_fields(fallback_base_url),
+            **_global_email_fields(),
         }
         if certificate:
             res = await facturador_gateway.create_company_with_certificate(

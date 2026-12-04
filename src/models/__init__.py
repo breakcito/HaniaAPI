@@ -15,6 +15,7 @@ from src.models.establishment import Establishment
 from src.models.recipient import Recipient
 from src.models.mill import Mill
 from src.models.carrier import Carrier
+from src.models.system_setting import SystemSetting
 
 __all__ = [
     "User",
@@ -37,4 +38,5 @@ __all__ = [
     "Recipient",
     "Mill",
     "Carrier",
+    "SystemSetting",
 ]

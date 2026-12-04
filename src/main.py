@@ -42,6 +42,7 @@ from src.api.establishments import router as establishments_router
 from src.api.recipients import router as recipients_router
 from src.api.mills import router as mills_router
 from src.api.carriers import router as carriers_router
+from src.api.settings import router as settings_router
 from src.services.facturador.sweep import sweep_stuck_documents
 logger = logging.getLogger("hania_api")
 
@@ -161,6 +162,7 @@ app.include_router(establishments_router, prefix="/api")
 app.include_router(recipients_router, prefix="/api")
 app.include_router(mills_router, prefix="/api")
 app.include_router(carriers_router, prefix="/api")
+app.include_router(settings_router, prefix="/api")
 
 @app.get("/health")
 @app.get("/api/health")
