@@ -1,17 +1,17 @@
-from typing import List, Optional, Dict, Any
+import logging
+from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime
-from decimal import Decimal
-from src.core.datetime_peru import now_peru
+from decimal import Decimal, ROUND_HALF_UP
+from src.core.datetime_peru import now_peru, parse_iso_date
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
-from src.core.config import settings
 from src.core.database import get_db
 from src.core.deps import get_current_user
+from src.core.intern_logger import log_intern
 from src.models.user import User
 from src.models.company import Company
 from src.models.client import Client
-from src.models.product import Product
 from src.models.bank import BankAccount
 from src.models.document import Document, DocumentItem
 from src.models.applied_advance import AppliedAdvance
@@ -23,21 +23,172 @@ from src.services.facturador.company_link import (
     HaniafacsLinkError,
 )
 from src.services.facturador.responses import (
+    clean_file_url,
     map_status,
     file_urls,
     raise_haniafacs_error,
 )
 from src.services.facturador.sync import (
     sync_document_status_from_facturador,
+    reverse_applied_advances_for_document,
     FacturadorSyncError,
 )
 
+logger = logging.getLogger("hania_api.documents")
 router = APIRouter(prefix="/documents", tags=["Comprobantes Electrónicos"])
+
+TWO_DEC = Decimal("0.01")
+IGV_RATE = Decimal("0.18")
+IGV_FACTOR = Decimal("1.18")
 
 DEFAULT_INVOICE_OBSERVATION = (
     "DOLARES:BANCO BBVA 0011-0249-0100223354 CCI:011-249-000100223354-00 "
     "/CONTRATO <digitar aqui>/ REF.TMHB<digitar aqui> TN/REF tms <DIGITAR AQUi>"
 )
+
+
+def _q2(value: Decimal) -> Decimal:
+    return value.quantize(TWO_DEC, rounding=ROUND_HALF_UP)
+
+
+def _deduct_advances_proportionally(
+    total_taxable: Decimal,
+    total_exonerated: Decimal,
+    total_unaffected: Decimal,
+    total_exportation: Decimal,
+    total_igv: Decimal,
+    adv_total_sum: Decimal,
+    total_icbper: Decimal = Decimal("0.00"),
+    total_discount: Decimal = Decimal("0.00"),
+) -> Tuple[Decimal, Decimal, Decimal, Decimal, Decimal, Decimal]:
+    """Descuenta anticipos con precisión Decimal ROUND_HALF_UP en facturas gravadas, no gravadas o mixtas."""
+    total_doc = max(
+        Decimal("0.00"),
+        _q2(
+            total_taxable
+            + total_exonerated
+            + total_unaffected
+            + total_exportation
+            + total_igv
+            + total_icbper
+            - total_discount
+        ),
+    )
+    if adv_total_sum > total_doc:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"El total de anticipos aplicados ({_q2(adv_total_sum)}) supera "
+                f"el importe total del comprobante ({total_doc})."
+            ),
+        )
+
+    if adv_total_sum <= Decimal("0"):
+        return (
+            _q2(total_taxable),
+            _q2(total_exonerated),
+            _q2(total_unaffected),
+            _q2(total_exportation),
+            _q2(total_igv),
+            total_doc,
+        )
+
+    taxable_gross = total_taxable + total_igv
+    non_taxable_total = total_exonerated + total_unaffected + total_exportation
+    buckets_gross_total = taxable_gross + non_taxable_total
+
+    effective_adv = min(adv_total_sum, buckets_gross_total)
+    extra_adv_offset = max(Decimal("0.00"), adv_total_sum - effective_adv)
+
+    if non_taxable_total <= Decimal("0") and taxable_gross > Decimal("0"):
+        taxable_adv_gross = effective_adv
+        non_taxable_adv = Decimal("0")
+    elif taxable_gross <= Decimal("0") and non_taxable_total > Decimal("0"):
+        taxable_adv_gross = Decimal("0")
+        non_taxable_adv = effective_adv
+    elif buckets_gross_total > Decimal("0"):
+        taxable_adv_gross = _q2(effective_adv * taxable_gross / buckets_gross_total)
+        if taxable_adv_gross > taxable_gross:
+            taxable_adv_gross = taxable_gross
+        non_taxable_adv = effective_adv - taxable_adv_gross
+        if non_taxable_adv > non_taxable_total:
+            excess = non_taxable_adv - non_taxable_total
+            non_taxable_adv = non_taxable_total
+            taxable_adv_gross = min(taxable_gross, taxable_adv_gross + excess)
+    else:
+        taxable_adv_gross = Decimal("0")
+        non_taxable_adv = Decimal("0")
+
+    if taxable_adv_gross > Decimal("0"):
+        adv_base = taxable_adv_gross / IGV_FACTOR
+        total_taxable = max(Decimal("0.00"), _q2(total_taxable - adv_base))
+        total_igv = _q2(total_taxable * IGV_RATE)
+    else:
+        total_taxable = _q2(total_taxable)
+        total_igv = _q2(total_igv)
+
+    if non_taxable_adv > Decimal("0") and non_taxable_total > Decimal("0"):
+        rem_non_tax = non_taxable_adv
+        exo_share = min(
+            total_exonerated,
+            rem_non_tax,
+            _q2(non_taxable_adv * total_exonerated / non_taxable_total),
+        )
+        rem_non_tax -= exo_share
+        unaff_share = min(
+            total_unaffected,
+            rem_non_tax,
+            _q2(non_taxable_adv * total_unaffected / non_taxable_total),
+        )
+        rem_non_tax -= unaff_share
+        exp_share = min(total_exportation, rem_non_tax)
+        rem_non_tax -= exp_share
+
+        if rem_non_tax > Decimal("0"):
+            for avail, name in (
+                (total_exonerated - exo_share, "exo"),
+                (total_unaffected - unaff_share, "unaff"),
+                (total_exportation - exp_share, "exp"),
+            ):
+                if avail > Decimal("0") and rem_non_tax > Decimal("0"):
+                    take = min(avail, rem_non_tax)
+                    if name == "exo":
+                        exo_share += take
+                    elif name == "unaff":
+                        unaff_share += take
+                    else:
+                        exp_share += take
+                    rem_non_tax -= take
+
+        total_exonerated = max(Decimal("0.00"), _q2(total_exonerated - exo_share))
+        total_unaffected = max(Decimal("0.00"), _q2(total_unaffected - unaff_share))
+        total_exportation = max(Decimal("0.00"), _q2(total_exportation - exp_share))
+    else:
+        total_exonerated = _q2(total_exonerated)
+        total_unaffected = _q2(total_unaffected)
+        total_exportation = _q2(total_exportation)
+
+    final_total = max(
+        Decimal("0.00"),
+        _q2(
+            total_taxable
+            + total_exonerated
+            + total_unaffected
+            + total_exportation
+            + total_igv
+            + total_icbper
+            - total_discount
+            - extra_adv_offset
+        ),
+    )
+    return (
+        total_taxable,
+        total_exonerated,
+        total_unaffected,
+        total_exportation,
+        total_igv,
+        final_total,
+    )
 
 
 @router.get("", response_model=List[DocumentOut])
@@ -105,16 +256,20 @@ def list_documents(
 def list_available_advances(
     company_id: int = Query(...),
     client_doc_number: str = Query(...),
+    is_test_mode: Optional[bool] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Lista anticipos disponibles con saldo para un cliente en específico."""
+    """Lista anticipos aceptados disponibles con saldo para un cliente y entorno en específico."""
+    effective_test_mode = False if is_test_mode is None else is_test_mode
     advances = (
         db.query(Document)
         .filter(
             Document.company_id == company_id,
             Document.client_doc_number == client_doc_number.strip(),
             Document.is_advance == True,
+            Document.status == "accepted",
+            Document.is_test_mode == effective_test_mode,
             Document.advance_balance > 0,
             Document.is_active == True,
         )
@@ -135,6 +290,7 @@ def list_available_advances(
                 "type_code": adv.type_code,
                 "issue_date": str(adv.issue_date),
                 "currency": adv.currency,
+                "is_test_mode": adv.is_test_mode,
                 "original_amount": float(adv.advance_total),
                 "applied_amount": applied_total,
                 "balance": float(adv.advance_balance),
@@ -172,6 +328,22 @@ async def create_document(
     if not company:
         raise HTTPException(status_code=404, detail="Empresa emisora no encontrada")
 
+    # Resolver empresa emisora en Haniafacs ANTES de abrir mutaciones locales
+    try:
+        haniafacs_company_id = await resolve_haniafacs_company_id(
+            db, company, payload.is_test_mode
+        )
+    except HaniafacsLinkError as exc:
+        log_intern(
+            level="WARNING",
+            channel="documents",
+            event="document_company_link_error",
+            message=str(exc),
+            user_id=current_user.id,
+            company_id=company.id,
+        )
+        raise HTTPException(status_code=400, detail=str(exc))
+
     series = payload.series.strip().upper()
 
     # 1. Determinar o auto-calcular el siguiente correlativo
@@ -200,33 +372,21 @@ async def create_document(
         base_corr = series_record.correlative_current if series_record else 0
         correlative = max(base_corr, max_corr) + 1
 
-    # 2. Calcular totales a partir de los ítems SIN redondeo intermedio (precisión completa)
+    # 2. Calcular totales a partir de los ítems SIN redondeo intermedio
     total_taxable = Decimal("0")
     total_exonerated = Decimal("0")
     total_unaffected = Decimal("0")
     total_exportation = Decimal("0")
     total_free = Decimal("0")
-    total_igv = Decimal("0")
-    total_doc = Decimal("0")
+    total_icbper = Decimal("0")
 
     FREE_IGV_TYPES = {
-        "11",
-        "12",
-        "13",
-        "14",
-        "15",
-        "16",
-        "21",
-        "31",
-        "32",
-        "33",
-        "34",
-        "35",
-        "36",
-        "37",
+        "11", "12", "13", "14", "15", "16", "21",
+        "31", "32", "33", "34", "35", "36", "37",
     }
 
     items_to_create = list(payload.items)
+    item_attributes_list: List[Optional[Dict[str, Any]]] = []
     for it in payload.items:
         item_base = Decimal(str(it.unit_value)) * Decimal(str(it.quantity))
         igv_t = (it.igv_type or "10").strip()
@@ -243,21 +403,74 @@ async def create_document(
         else:
             total_taxable += item_base
 
-    if total_taxable > Decimal("0"):
-        total_igv = total_taxable * Decimal("0.18")
-    else:
-        total_igv = Decimal("0")
-    total_doc = (
-        total_taxable
-        + total_exonerated
-        + total_unaffected
-        + total_exportation
-        + total_igv
-    )
+        attrs = dict(it.attributes) if it.attributes else None
+        item_attributes_list.append(attrs)
+        if attrs:
+            if attrs.get("icbper_amount") is not None:
+                total_icbper += Decimal(str(attrs["icbper_amount"]))
+            elif attrs.get("icbper"):
+                factor = Decimal(str(attrs.get("factor_icbper") or "0.50"))
+                total_icbper += Decimal(str(it.quantity)) * factor
 
-    # 3. Guardar/actualizar cliente en la libreta si no existía (directorio corporativo)
+    total_igv = (
+        _q2(total_taxable * IGV_RATE)
+        if total_taxable > Decimal("0")
+        else Decimal("0.00")
+    )
+    total_free = _q2(total_free)
+    total_icbper = _q2(total_icbper)
+    total_discount = _q2(Decimal(str(payload.total_discount or 0)))
+
+    # 3. Manejo de Anticipos y deducción proporcional con Decimal ROUND_HALF_UP
+    is_advance = payload.is_advance
+    has_deductions = bool(payload.applied_advances)
+
+    if payload.applied_advances:
+        adv_total_sum = sum(
+            (Decimal(str(adv.amount)) for adv in payload.applied_advances),
+            Decimal("0"),
+        )
+        (
+            total_taxable,
+            total_exonerated,
+            total_unaffected,
+            total_exportation,
+            total_igv,
+            total_doc,
+        ) = _deduct_advances_proportionally(
+            total_taxable,
+            total_exonerated,
+            total_unaffected,
+            total_exportation,
+            total_igv,
+            adv_total_sum,
+            total_icbper=total_icbper,
+            total_discount=total_discount,
+        )
+    else:
+        total_taxable = _q2(total_taxable)
+        total_exonerated = _q2(total_exonerated)
+        total_unaffected = _q2(total_unaffected)
+        total_exportation = _q2(total_exportation)
+        total_doc = max(
+            Decimal("0.00"),
+            _q2(
+                total_taxable
+                + total_exonerated
+                + total_unaffected
+                + total_exportation
+                + total_igv
+                + total_icbper
+                - total_discount
+            ),
+        )
+
+    advance_total = total_doc if is_advance else Decimal("0.00")
+    advance_balance = total_doc if is_advance else Decimal("0.00")
+
+    # 4. Guardar/actualizar cliente en la libreta si no existía
     existing_client = (
-        db.query(Client.id)
+        db.query(Client)
         .filter(
             Client.doc_number == payload.client.doc_number.strip(),
         )
@@ -271,10 +484,23 @@ async def create_document(
                 name=payload.client.name.strip(),
                 address=payload.client.address,
                 email=payload.client.email,
+                ubigeo=payload.client.ubigeo,
+                department=payload.client.department,
+                province=payload.client.province,
+                district=payload.client.district,
             )
         )
+    else:
+        if payload.client.ubigeo and not existing_client.ubigeo:
+            existing_client.ubigeo = payload.client.ubigeo
+        if payload.client.department and not existing_client.department:
+            existing_client.department = payload.client.department
+        if payload.client.province and not existing_client.province:
+            existing_client.province = payload.client.province
+        if payload.client.district and not existing_client.district:
+            existing_client.district = payload.client.district
 
-    # 4. Respetar exactamente las observaciones enviadas por el usuario (sin autocompletar forzado)
+    # 5. Observaciones y orden de compra
     observations = (
         payload.observations.strip()
         if payload.observations and payload.observations.strip()
@@ -286,7 +512,7 @@ async def create_document(
         else None
     )
 
-    # 5. Obtener cuentas bancarias visibles en PDF de la empresa emisora para pie_pagina (con eager loading del banco)
+    # 6. Cuentas bancarias visibles en PDF para pie_pagina
     bank_accounts = (
         db.query(BankAccount)
         .options(joinedload(BankAccount.bank))
@@ -309,7 +535,8 @@ async def create_document(
         }
         for ba in bank_accounts
     ]
-    pie_pagina_data = payload.pie_pagina or {}
+    pie_pagina_data = dict(payload.pie_pagina) if payload.pie_pagina else {}
+    pie_pagina_data.pop("_meta", None)
     if cuentas_bancarias_list and "cuentas_bancarias" not in pie_pagina_data:
         pie_pagina_data["cuentas_bancarias"] = cuentas_bancarias_list
     elif (
@@ -327,56 +554,57 @@ async def create_document(
                 if acc_num in logo_by_account:
                     cb["logo"] = logo_by_account[acc_num]
 
-    # 6. Manejo de Anticipos y deducción sobre base imponible / IGV / total
-    is_advance = payload.is_advance
-    has_deductions = bool(payload.applied_advances)
+    # Guardar metadatos sin columna propia en pie_pagina["_meta"]
+    doc_meta: Dict[str, Any] = {}
+    if total_icbper > Decimal("0"):
+        doc_meta["total_icbper"] = float(total_icbper)
+    client_location = {
+        k: v
+        for k, v in {
+            "ubigeo": payload.client.ubigeo,
+            "department": payload.client.department,
+            "province": payload.client.province,
+            "district": payload.client.district,
+        }.items()
+        if v
+    }
+    if client_location:
+        doc_meta["client_location"] = client_location
+    if any(a is not None for a in item_attributes_list):
+        doc_meta["item_attributes"] = item_attributes_list
 
-    if payload.applied_advances:
-        adv_total_sum = sum(
-            (Decimal(str(adv.amount)) for adv in payload.applied_advances), Decimal("0")
-        )
-        if total_igv > Decimal("0"):
-            adv_base_sum = adv_total_sum / Decimal("1.18")
-        else:
-            adv_base_sum = adv_total_sum
+    pie_pagina_to_save = dict(pie_pagina_data)
+    if doc_meta:
+        pie_pagina_to_save["_meta"] = doc_meta
 
-        # Descontar anticipo sobre base sin redondeo intermedio y recalcular IGV y total desde esa base exacta
-        if total_doc >= adv_total_sum:
-            total_taxable = max(Decimal("0"), total_taxable - adv_base_sum)
-            total_igv = (
-                (total_taxable * Decimal("0.18"))
-                if total_igv > Decimal("0")
-                else Decimal("0")
-            )
-            total_doc = (
-                total_taxable
-                + total_exonerated
-                + total_unaffected
-                + total_exportation
-                + total_igv
-            )
-
-    advance_total = total_doc if is_advance else Decimal("0.00")
-    advance_balance = total_doc if is_advance else Decimal("0.00")
-
+    # Detracción redondeada al entero más cercano según normativa SUNAT (ROUND_HALF_UP)
     detraction_dict = (
         payload.detraction.model_dump(mode="json") if payload.detraction else None
     )
-    if detraction_dict and detraction_dict.get("amount") is not None:
-        detraction_dict["amount"] = float(round(float(detraction_dict["amount"])))
+    if detraction_dict:
+        if detraction_dict.get("amount") is not None:
+            det_amount = Decimal(str(detraction_dict["amount"])).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+            detraction_dict["amount"] = float(det_amount)
+        if detraction_dict.get("exchange_rate") is None and payload.exchange_rate is not None:
+            detraction_dict["exchange_rate"] = float(payload.exchange_rate)
 
+    establishment_code = (company.establishment_code or "0000").strip()[:4].zfill(4)
     now_pe = now_peru()
     new_doc = Document(
         company_id=company.id,
         is_test_mode=payload.is_test_mode,
         type_code=payload.type_code,
         operation_type=payload.operation_type,
+        establishment_code=establishment_code,
         series=series,
         correlative=correlative,
-        issue_date=payload.issue_date,
+        issue_date=parse_iso_date(payload.issue_date),
         issue_time=payload.issue_time or now_pe.strftime("%H:%M:%S"),
-        due_date=payload.due_date,
+        due_date=parse_iso_date(payload.due_date),
         currency=payload.currency,
+        exchange_rate=payload.exchange_rate,
         payment_method=payload.payment_method,
         installments=(
             [i.model_dump(mode="json") for i in payload.installments]
@@ -390,7 +618,9 @@ async def create_document(
         note_data=payload.note.model_dump() if payload.note else None,
         observations=observations,
         purchase_order=purchase_order,
-        pie_pagina=pie_pagina_data,
+        plate_number=payload.plate_number.strip() if payload.plate_number and payload.plate_number.strip() else None,
+        extra_fields=payload.extra_fields,
+        pie_pagina=pie_pagina_to_save,
         company_logo=company.logo_url,
         is_advance=is_advance,
         advance_total=advance_total,
@@ -404,7 +634,12 @@ async def create_document(
         seller_name=payload.seller_name,
         employee_id=payload.employee_id,
         total_taxable=total_taxable,
+        total_unaffected=total_unaffected,
+        total_exonerated=total_exonerated,
+        total_free=total_free,
+        total_exportation=total_exportation,
         total_igv=total_igv,
+        total_discount=total_discount,
         total=total_doc,
         status="pending",
         created_at=now_pe,
@@ -434,7 +669,7 @@ async def create_document(
         created_items.append(doc_item)
     new_doc.items = created_items
 
-    # 7. Registrar deducción de anticipos en Hania
+    # 7. Registrar deducción de anticipos en Hania (en la misma transacción aún sin commit)
     applied_advances_for_haniafacs = []
     if payload.applied_advances:
         for adv in payload.applied_advances:
@@ -448,9 +683,13 @@ async def create_document(
                 )
                 if orig_adv:
                     if orig_adv.advance_balance < amount:
+                        db.rollback()
                         raise HTTPException(
                             status_code=400,
-                            detail=f"El monto a aplicar ({amount}) supera el saldo disponible del anticipo {orig_adv.document_number} ({orig_adv.advance_balance})",
+                            detail=(
+                                f"El monto a aplicar ({amount}) supera el saldo disponible "
+                                f"del anticipo {orig_adv.document_number} ({orig_adv.advance_balance})"
+                            ),
                         )
                     orig_adv.advance_balance = max(
                         Decimal("0.00"), orig_adv.advance_balance - amount
@@ -463,7 +702,7 @@ async def create_document(
                 advance_type_code=adv.type_code,
                 advance_series=adv.series.upper(),
                 advance_correlative=str(adv.correlative),
-                advance_issue_date=adv.issue_date,
+                advance_issue_date=parse_iso_date(adv.issue_date),
                 amount=amount,
                 description=adv.description
                 or f"Deducción anticipo {adv.series}-{adv.correlative}",
@@ -495,54 +734,31 @@ async def create_document(
             )
             .first()
         )
-
         if affected_doc:
-            prior_applieds = (
-                db.query(AppliedAdvance)
-                .filter(
-                    AppliedAdvance.document_id == affected_doc.id,
-                    AppliedAdvance.is_reversed == False,
-                )
-                .all()
-            )
-            for pa in prior_applieds:
-                if pa.advance_document_id:
-                    orig_adv = (
-                        db.query(Document)
-                        .filter(Document.id == pa.advance_document_id)
-                        .first()
-                    )
-                    if orig_adv:
-                        orig_adv.advance_balance += pa.amount
-                pa.is_reversed = True
+            reverse_applied_advances_for_document(db, affected_doc.id)
 
-    # Actualizar correlativo registrado de la serie (reutilizando series_record)
+    # Actualizar correlativo registrado de la serie (sin commit hasta confirmar en Haniafacs)
     if series_record:
         series_record.correlative_current = max(
             series_record.correlative_current, correlative
         )
 
-    # 9. Enviar a Haniafacs API (con enlace inmediato al PDF)
-    try:
-        haniafacs_company_id = await resolve_haniafacs_company_id(
-            db, company, payload.is_test_mode
-        )
-    except HaniafacsLinkError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    db.flush()
 
-    haniafacs_payload = {
+    haniafacs_payload: Dict[str, Any] = {
         "company_id": haniafacs_company_id,
         "external_id": str(new_doc.id),
         "is_test": payload.is_test_mode,
         "type_code": payload.type_code,
         "operation_type": payload.operation_type,
-        "establishment_code": (company.establishment_code or "0000").strip()[:4].zfill(4),
+        "establishment_code": establishment_code,
         "series": series,
         "correlative": correlative,
         "issue_date": str(payload.issue_date),
         "issue_time": new_doc.issue_time,
         "due_date": str(payload.due_date) if payload.due_date else None,
         "currency": payload.currency,
+        "exchange_rate": float(payload.exchange_rate) if payload.exchange_rate is not None else None,
         "payment_method": payload.payment_method.lower(),
         "installments": (
             [i.model_dump(mode="json") for i in payload.installments]
@@ -554,7 +770,8 @@ async def create_document(
         "prepayments": payload.prepayments,
         "related_documents": payload.related_documents,
         "purchase_order": purchase_order,
-        "plate_number": payload.plate_number,
+        "plate_number": payload.plate_number.strip() if payload.plate_number and payload.plate_number.strip() else None,
+        "extra_fields": payload.extra_fields,
         "observations": observations,
         "pie_pagina": pie_pagina_data,
         "company_logo": company.logo_url,
@@ -569,6 +786,10 @@ async def create_document(
             "name": payload.client.name.strip(),
             "address": payload.client.address,
             "email": payload.client.email,
+            "ubigeo": payload.client.ubigeo,
+            "department": payload.client.department,
+            "province": payload.client.province,
+            "district": payload.client.district,
         },
         "totals": {
             "taxable": float(total_taxable),
@@ -577,8 +798,8 @@ async def create_document(
             "free": float(total_free),
             "exportation": float(total_exportation),
             "igv": float(total_igv),
-            "icbper": 0.0,
-            "discount": 0.0,
+            "icbper": float(total_icbper),
+            "discount": float(total_discount),
             "total": float(total_doc),
         },
         "items": [
@@ -592,50 +813,72 @@ async def create_document(
                 "igv_type": it.igv_type,
                 "igv_amount": float(it.igv_amount),
                 "total": float(it.total),
+                "attributes": item_attributes_list[idx],
             }
-            for it in created_items
+            for idx, it in enumerate(created_items)
         ],
     }
 
+    # 9. Enviar a Haniafacs API; si falla, hacer rollback para no dejar saldo/correlativo/NC inconsistentes
     result = await haniafacs_client.send_document(haniafacs_payload)
     if result.get("error"):
-        err_code = result.get("status_code", 502)
-        new_doc.status = "error" if err_code >= 500 else "rejected"
-        new_doc.sunat_description = result.get(
-            "message", "Error de comunicación o validación con Haniafacs API"
+        doc_num = new_doc.document_number
+        db.rollback()
+        log_intern(
+            level="ERROR" if result.get("status_code", 502) >= 500 else "WARNING",
+            channel="documents",
+            event="document_send_failed",
+            message=f"Fallo emitiendo comprobante {doc_num} en Haniafacs: {result.get('message')}",
+            user_id=current_user.id,
+            company_id=company.id,
+            document_number=doc_num,
+            status_code=result.get("status_code"),
+            context={"response": result},
         )
-        db.commit()
         raise_haniafacs_error(result)
 
-    doc_data = result.get("data", {})
+    doc_data = result.get("data", {}) or {}
     haniafacs_id = doc_data.get("id")
     if haniafacs_id:
         new_doc.facturador_document_id = str(haniafacs_id)
-        # Tomar links inmediatos devueltos por Haniafacs
-        links = doc_data.get("links", {})
+        links = doc_data.get("links", {}) or {}
         fallback_urls = file_urls("documents", str(haniafacs_id))
-        raw_pdf = links.get("pdf") or fallback_urls["pdf_url"]
-        raw_xml = links.get("xml") or fallback_urls["xml_url"]
-        raw_cdr = links.get("cdr") or fallback_urls["cdr_url"]
-        new_doc.pdf_url = raw_pdf.replace("hhttp://", "http://")
-        new_doc.xml_url = raw_xml.replace("hhttp://", "http://")
-        new_doc.cdr_url = raw_cdr.replace("hhttp://", "http://")
+        new_doc.pdf_url = clean_file_url(links.get("pdf") or fallback_urls["pdf_url"])
+        new_doc.xml_url = clean_file_url(links.get("xml") or fallback_urls["xml_url"])
+        new_doc.cdr_url = clean_file_url(links.get("cdr") or fallback_urls["cdr_url"])
 
-    if new_doc.status == "pending":
-        haniafacs_status = doc_data.get("status", "pending")
-        new_doc.status = map_status(haniafacs_status)
-        if new_doc.status == "accepted":
-            new_doc.sunat_code = "0"
-            new_doc.sunat_description = doc_data.get(
-                "sunat_description", "Aceptado por SUNAT"
-            )
-        else:
-            new_doc.sunat_code = "0"
-            new_doc.sunat_description = (
-                "Comprobante emitido y encolado para procesamiento en Haniafacs."
-            )
+    haniafacs_status = doc_data.get("status", "pending")
+    new_doc.status = map_status(haniafacs_status)
+    sunat_info = doc_data.get("sunat") or {}
+    raw_sunat_code = doc_data.get("sunat_code") or sunat_info.get("code")
+    raw_sunat_desc = doc_data.get("sunat_description") or sunat_info.get("description")
+    if new_doc.status == "accepted":
+        new_doc.sunat_code = str(raw_sunat_code) if raw_sunat_code is not None else "0"
+        new_doc.sunat_description = raw_sunat_desc or "Aceptado por SUNAT"
+    else:
+        new_doc.sunat_code = str(raw_sunat_code) if raw_sunat_code is not None else None
+        new_doc.sunat_description = raw_sunat_desc or (
+            "Comprobante emitido y encolado para procesamiento en Haniafacs."
+        )
 
     db.commit()
+    db.refresh(new_doc)
+    log_intern(
+        level="INFO",
+        channel="documents",
+        event="document_created",
+        message=f"Comprobante {new_doc.document_number} emitido con estado {new_doc.status}",
+        user_id=current_user.id,
+        company_id=company.id,
+        document_number=new_doc.document_number,
+        context={
+            "document_id": new_doc.id,
+            "type_code": new_doc.type_code,
+            "facturador_document_id": new_doc.facturador_document_id,
+            "status": new_doc.status,
+            "total": float(new_doc.total),
+        },
+    )
     return new_doc
 
 
@@ -673,39 +916,80 @@ async def void_document(
         raise HTTPException(
             status_code=400, detail="El comprobante ya se encuentra anulado"
         )
-
-    # Si es una factura que aplicó anticipos y se anula, revertir el saldo de los anticipos
-    prior_advances = (
-        db.query(AppliedAdvance)
-        .filter(
-            AppliedAdvance.document_id == doc.id,
-            AppliedAdvance.is_reversed == False,
+    if doc.status == "void_pending":
+        raise HTTPException(
+            status_code=400,
+            detail="El comprobante ya tiene una solicitud de anulación en proceso",
         )
-        .all()
-    )
-    for adv in prior_advances:
-        if adv.advance_document_id:
-            orig_adv = (
-                db.query(Document)
-                .filter(Document.id == adv.advance_document_id)
-                .first()
+
+    if not doc.facturador_document_id:
+        if doc.status == "accepted":
+            raise HTTPException(
+                status_code=422,
+                detail="No se puede anular localmente un comprobante aceptado sin ID en el facturador.",
             )
-            if orig_adv:
-                orig_adv.advance_balance += adv.amount
-        adv.is_reversed = True
-
-    # Invocar anulación en Haniafacs API
-    if doc.facturador_document_id:
-        result = await haniafacs_client.void_document(
-            doc.facturador_document_id, payload.reason
+        logger.info(
+            "Anulando localmente comprobante %s (id=%s, estado=%s) sin ID en facturador.",
+            doc.document_number,
+            doc.id,
+            doc.status,
         )
-        if result.get("error"):
-            raise_haniafacs_error(result)
+        reverse_applied_advances_for_document(db, doc.id)
+        doc.status = "voided"
+        doc.void_reason = payload.reason
+        doc.voided_at = now_peru()
+        db.commit()
+        db.refresh(doc)
+        log_intern(
+            level="INFO",
+            channel="documents",
+            event="document_voided_local",
+            message=f"Comprobante {doc.document_number} anulado localmente (sin ID en facturador).",
+            user_id=current_user.id,
+            company_id=doc.company_id,
+            document_number=doc.document_number,
+            context={"document_id": doc.id, "reason": payload.reason},
+        )
+        return doc
 
-    now_pe = now_peru()
-    doc.status = "voided"
-    doc.void_reason = payload.reason
-    doc.voided_at = now_pe
+    # Invocar anulación en Haniafacs API primero
+    result = await haniafacs_client.void_document(
+        doc.facturador_document_id, payload.reason
+    )
+    if result.get("error"):
+        log_intern(
+            level="WARNING" if result.get("status_code", 502) < 500 else "ERROR",
+            channel="documents",
+            event="document_void_failed",
+            message=f"Fallo anulando comprobante {doc.document_number}: {result.get('message')}",
+            user_id=current_user.id,
+            company_id=doc.company_id,
+            document_number=doc.document_number,
+            status_code=result.get("status_code"),
+            context={"document_id": doc.id, "response": result},
+        )
+        raise_haniafacs_error(result)
+
+    remote_status = (((result.get("data") or {}).get("status")) or "void_pending").lower()
+    if remote_status == "voided":
+        doc.status = "voided"
+        doc.void_reason = payload.reason
+        doc.voided_at = now_peru()
+        reverse_applied_advances_for_document(db, doc.id)
+    else:
+        doc.status = "void_pending"
+        doc.void_reason = payload.reason
+
     db.commit()
     db.refresh(doc)
+    log_intern(
+        level="INFO",
+        channel="documents",
+        event="document_void_requested" if doc.status == "void_pending" else "document_voided",
+        message=f"Comprobante {doc.document_number} marcado como {doc.status}",
+        user_id=current_user.id,
+        company_id=doc.company_id,
+        document_number=doc.document_number,
+        context={"document_id": doc.id, "reason": payload.reason, "status": doc.status},
+    )
     return doc

@@ -6,8 +6,10 @@ o microservicio con solo configurar la URL base y la API Key.
 
 import httpx
 import logging
+import time
 from typing import Optional, Dict, Any, List
 from src.core.config import settings
+from src.core.intern_logger import log_intern
 from src.services.system_settings import get_effective_api_key
 
 logger = logging.getLogger("facturador_gateway")
@@ -39,6 +41,11 @@ class FacturadorClient:
             )
         return self._client
 
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+
     def _get_headers(self, is_multipart: bool = False) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
         # En multipart httpx define el Content-Type con su boundary
@@ -60,9 +67,17 @@ class FacturadorClient:
         form_data: Optional[Dict[str, Any]] = None,
         files: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        url = f"{self.base_url}/api/v1/{endpoint.lstrip('/')}"
+        clean_endpoint = endpoint.lstrip("/")
+        url = f"{self.base_url}/api/v1/{clean_endpoint}"
         is_multipart = files is not None
         headers = self._get_headers(is_multipart)
+
+        doc_num = None
+        if isinstance(json_data, dict) and json_data.get("series") and json_data.get("correlative") is not None:
+            try:
+                doc_num = f"{str(json_data['series']).upper()}-{str(int(json_data['correlative'])).zfill(8)}"
+            except Exception:
+                doc_num = f"{json_data.get('series')}-{json_data.get('correlative')}"
 
         # Si hay json_data, serializarlo explícitamente convirtiendo Decimals a float
         content = None
@@ -70,6 +85,7 @@ class FacturadorClient:
             content = json.dumps(json_data, default=_json_default).encode("utf-8")
 
         client = self._get_client()
+        start_ts = time.perf_counter()
         try:
             response = await client.request(
                 method=method,
@@ -81,6 +97,7 @@ class FacturadorClient:
                 headers=headers,
                 timeout=timeout,
             )
+            duration_ms = (time.perf_counter() - start_ts) * 1000.0
 
             content_type = response.headers.get("content-type", "")
             if "application/json" in content_type:
@@ -89,10 +106,42 @@ class FacturadorClient:
                 data = {"text": response.text}
 
             if response.status_code in (200, 201, 202):
+                log_intern(
+                    level="INFO",
+                    channel="facturador",
+                    event="facturador_response",
+                    message=f"{method} {clean_endpoint} -> {response.status_code}",
+                    document_number=doc_num,
+                    status_code=response.status_code,
+                    duration_ms=duration_ms,
+                    context={
+                        "method": method,
+                        "endpoint": clean_endpoint,
+                        "params": params,
+                        "request": json_data if json_data is not None else form_data,
+                        "response": data,
+                    },
+                )
                 return data
             else:
                 logger.warning(
                     f"Facturador API error [{response.status_code}] on {method} {url}: {response.text}"
+                )
+                log_intern(
+                    level="ERROR" if response.status_code >= 500 else "WARNING",
+                    channel="facturador",
+                    event="facturador_http_error",
+                    message=f"{method} {clean_endpoint} -> {response.status_code}: {data.get('message', '')}",
+                    document_number=doc_num,
+                    status_code=response.status_code,
+                    duration_ms=duration_ms,
+                    context={
+                        "method": method,
+                        "endpoint": clean_endpoint,
+                        "params": params,
+                        "request": json_data if json_data is not None else form_data,
+                        "response": data,
+                    },
                 )
                 return {
                     "error": True,
@@ -104,8 +153,25 @@ class FacturadorClient:
                     "raw": data,
                 }
         except httpx.RequestError as exc:
+            duration_ms = (time.perf_counter() - start_ts) * 1000.0
             logger.exception(
                 f"Error de red o timeout conectando con el facturador: {exc}"
+            )
+            log_intern(
+                level="ERROR",
+                channel="facturador",
+                event="facturador_network_error",
+                message=f"{method} {clean_endpoint} network error: {exc}",
+                document_number=doc_num,
+                status_code=503,
+                duration_ms=duration_ms,
+                context={
+                    "method": method,
+                    "endpoint": clean_endpoint,
+                    "params": params,
+                    "request": json_data if json_data is not None else form_data,
+                    "error": repr(exc),
+                },
             )
             return {
                 "error": True,
@@ -113,7 +179,22 @@ class FacturadorClient:
                 "message": f"No se pudo conectar con el servicio de facturación: {str(exc)}",
             }
         except Exception as exc:
+            duration_ms = (time.perf_counter() - start_ts) * 1000.0
             logger.exception(f"Error inesperado al invocar el facturador: {exc}")
+            log_intern(
+                level="ERROR",
+                channel="facturador",
+                event="facturador_unexpected_error",
+                message=f"{method} {clean_endpoint} unexpected error: {exc}",
+                document_number=doc_num,
+                status_code=500,
+                duration_ms=duration_ms,
+                context={
+                    "method": method,
+                    "endpoint": clean_endpoint,
+                    "error": repr(exc),
+                },
+            )
             return {
                 "error": True,
                 "status_code": 500,

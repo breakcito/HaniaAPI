@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from src.core.database import get_db
 from src.core.security import verify_password, get_password_hash, create_access_token
-from src.core.deps import get_current_user
+from src.core.deps import get_current_user, invalidate_user_cache
 from src.models.user import User
 from src.schemas.auth import LoginRequest, TokenResponse, UserCreate, UserUpdate, UserOut
 
@@ -98,6 +98,7 @@ def update_user(
 
     db.commit()
     db.refresh(user)
+    invalidate_user_cache(user.id)
     return user
 
 @router.delete("/users/{user_id}", status_code=status.HTTP_200_OK)
@@ -129,4 +130,5 @@ def delete_user(
     user.is_active = False
     user.deleted_at = datetime.now(timezone.utc)
     db.commit()
+    invalidate_user_cache(user.id)
     return {"message": "Usuario desactivado lógicamente con éxito", "id": user_id, "is_active": False}

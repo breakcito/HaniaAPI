@@ -8,16 +8,26 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import asyncio
+import logging
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-import logging
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logging.getLogger().setLevel(logging.INFO)
 
 from src.core.config import settings
+from src.core.intern_logger import bind_log_context, log_intern, reset_log_context
+from src.core.security import decode_access_token
 from src.api.auth import router as auth_router
 from src.api.companies import router as companies_router
 from src.api.documents import router as documents_router
@@ -43,12 +53,15 @@ from src.api.recipients import router as recipients_router
 from src.api.mills import router as mills_router
 from src.api.carriers import router as carriers_router
 from src.api.settings import router as settings_router
+from src.api.intern_logs import router as intern_logs_router
+from src.services.facturador.client import facturador_gateway
 from src.services.facturador.sweep import sweep_stuck_documents
+
 logger = logging.getLogger("hania_api")
 
 
 async def _document_sweep_loop(interval_seconds: int) -> None:
-    """Ejecuta periódicamente el barrido de comprobantes estancados sin bloquear la app."""
+    """Ejecuta periódicamente el barrido de comprobantes y guías estancadas sin bloquear la app."""
     while True:
         try:
             await asyncio.sleep(interval_seconds)
@@ -89,7 +102,9 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
         close_all_sse_streams()
+        await facturador_gateway.close()
         logger.info("Finalizando Hania API...")
+
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -109,6 +124,19 @@ def _cors_headers(request: Request) -> dict:
     }
 
 
+def _extract_user_id_from_request(request: Request) -> int | None:
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        return None
+    token = auth_header[7:].strip()
+    if not token:
+        return None
+    sub = decode_access_token(token)
+    if sub and str(sub).isdigit():
+        return int(sub)
+    return None
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     messages = []
@@ -118,17 +146,90 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         msg = err.get("msg", "valor inválido")
         messages.append(f"{field}: {msg}")
     detail = " | ".join(messages) if messages else "Los datos enviados no son válidos."
+    log_intern(
+        level="WARNING",
+        channel="http",
+        event="validation_error",
+        message=f"422 en {request.method} {request.url.path}: {detail}",
+        request_id=getattr(request.state, "request_id", None),
+        user_id=_extract_user_id_from_request(request),
+        status_code=422,
+        context={"method": request.method, "path": request.url.path, "errors": exc.errors()},
+    )
     return JSONResponse(status_code=422, content={"detail": detail}, headers=_cors_headers(request))
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.exception(f"Error no controlado en {request.method} {request.url.path}: {exc}")
+    log_intern(
+        level="ERROR",
+        channel="http",
+        event="unhandled_exception",
+        message=f"500 en {request.method} {request.url.path}: {exc}",
+        request_id=getattr(request.state, "request_id", None),
+        user_id=_extract_user_id_from_request(request),
+        status_code=500,
+        context={"method": request.method, "path": request.url.path, "error": repr(exc)},
+    )
     return JSONResponse(
         status_code=500,
         content={"detail": "Error interno al procesar la solicitud. Intente nuevamente."},
         headers=_cors_headers(request),
     )
+
+
+@app.middleware("http")
+async def http_intern_logging_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/intern-logs") or path == "/api/webhooks/stream":
+        return await call_next(request)
+
+    request_id = (request.headers.get("x-request-id") or "").strip() or uuid.uuid4().hex[:12]
+    user_id = _extract_user_id_from_request(request)
+    request.state.request_id = request_id
+    tokens = bind_log_context(request_id=request_id, user_id=user_id)
+    start_ts = time.perf_counter()
+
+    try:
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start_ts) * 1000.0
+        status_code = response.status_code
+        level = "ERROR" if status_code >= 500 else "WARNING" if status_code >= 400 else "INFO"
+        log_intern(
+            level=level,
+            channel="http",
+            event="http_request",
+            message=f"{request.method} {path} -> {status_code}",
+            request_id=request_id,
+            user_id=user_id,
+            status_code=status_code,
+            duration_ms=duration_ms,
+            context={
+                "method": request.method,
+                "path": path,
+                "query": str(request.url.query) if request.url.query else None,
+                "client": request.client.host if request.client else None,
+            },
+        )
+        response.headers["X-Request-ID"] = request_id
+        return response
+    except Exception as exc:
+        duration_ms = (time.perf_counter() - start_ts) * 1000.0
+        log_intern(
+            level="ERROR",
+            channel="http",
+            event="http_request_exception",
+            message=f"{request.method} {path} exception: {exc}",
+            request_id=request_id,
+            user_id=user_id,
+            status_code=500,
+            duration_ms=duration_ms,
+            context={"method": request.method, "path": path, "error": repr(exc)},
+        )
+        raise
+    finally:
+        reset_log_context(tokens)
 
 
 # CORS completamente permisivo (deshabilita bloqueos CORS en cualquier origen, incluso en errores)
@@ -163,6 +264,8 @@ app.include_router(recipients_router, prefix="/api")
 app.include_router(mills_router, prefix="/api")
 app.include_router(carriers_router, prefix="/api")
 app.include_router(settings_router, prefix="/api")
+app.include_router(intern_logs_router, prefix="/api")
+
 
 @app.get("/health")
 @app.get("/api/health")

@@ -39,6 +39,7 @@ class Document(Base):
     issue_time = Column(String(8), default="12:00:00", nullable=False)
     due_date = Column(Date, nullable=True)
     currency = Column(String(3), default="PEN", nullable=False)  # PEN, USD
+    exchange_rate = Column(Numeric(18, 6), nullable=True)
 
     # Forma de pago: contado, credito
     payment_method = Column(String(20), default="contado", nullable=False)
@@ -66,6 +67,8 @@ class Document(Base):
 
     observations = Column(Text, nullable=True)
     purchase_order = Column(String(50), nullable=True)
+    plate_number = Column(String(20), nullable=True)
+    extra_fields = Column(JSON, nullable=True)
     pie_pagina = Column(JSON, nullable=True)
     company_logo = Column(
         Text, nullable=True

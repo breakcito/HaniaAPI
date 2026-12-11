@@ -13,10 +13,18 @@ _STATUS_MAP = {
     "waiting_sunat": "sending",
     "accepted": "accepted",
     "rejected": "rejected",
+    "void_pending": "void_pending",
     "voided": "voided",
     "error": "error",
     "failed": "error",
 }
+
+
+def clean_file_url(url: Any) -> str | None:
+    """Normaliza enlaces devueltos por Haniafacs corrigiendo prefijos malformados."""
+    if not url:
+        return None
+    return str(url).replace("hhttp://", "http://")
 
 
 def map_status(haniafacs_status: str) -> str:

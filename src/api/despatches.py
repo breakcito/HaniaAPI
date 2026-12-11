@@ -1,12 +1,13 @@
+import logging
 from typing import List, Optional, Dict, Any
-from datetime import datetime
 from decimal import Decimal
-from src.core.datetime_peru import now_peru
+from src.core.datetime_peru import now_peru, parse_iso_date
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from src.core.database import get_db
 from src.core.deps import get_current_user
+from src.core.intern_logger import log_intern
 from src.models.user import User
 from src.models.company import Company
 from src.models.despatch import Despatch, DespatchItem
@@ -25,11 +26,17 @@ from src.services.facturador.company_link import (
     HaniafacsLinkError,
 )
 from src.services.facturador.responses import (
+    clean_file_url,
     map_status,
     file_urls,
     raise_haniafacs_error,
 )
+from src.services.facturador.sync import (
+    FacturadorSyncError,
+    sync_despatch_status_from_facturador,
+)
 
+logger = logging.getLogger("hania_api.despatches")
 router = APIRouter(prefix="/despatches", tags=["Guías de Remisión Electrónica"])
 
 
@@ -95,7 +102,23 @@ async def create_despatch(
     if not company:
         raise HTTPException(status_code=404, detail="Empresa emisora no encontrada")
 
-    # 1. Si se indicó corregir una guía anterior, darla de baja automáticamente
+    # Resolver empresa emisora en Haniafacs antes de abrir la transacción de emisión
+    try:
+        haniafacs_company_id = await resolve_haniafacs_company_id(
+            db, company, payload.is_test_mode
+        )
+    except HaniafacsLinkError as exc:
+        log_intern(
+            level="WARNING",
+            channel="despatches",
+            event="despatch_company_link_error",
+            message=str(exc),
+            user_id=current_user.id,
+            company_id=company.id,
+        )
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # 1. Si se indicó corregir una guía anterior, darla de baja automáticamente sin silenciar errores
     if payload.previous_despatch_id_to_void:
         prev_gre = (
             db.query(Despatch)
@@ -106,14 +129,66 @@ async def create_despatch(
             void_reason = "Baja por reemisión y corrección de datos de guía de remisión"
             if prev_gre.facturador_despatch_id:
                 try:
-                    await haniafacs_client.void_despatch(
+                    void_res = await haniafacs_client.void_despatch(
                         prev_gre.facturador_despatch_id, void_reason
                     )
-                except Exception:
-                    pass
-            prev_gre.status = "voided"
-            prev_gre.void_reason = void_reason
-            prev_gre.voided_at = now_peru()
+                except Exception as exc:
+                    logger.exception("Error inesperado anulando guía previa %s", prev_gre.id)
+                    log_intern(
+                        level="ERROR",
+                        channel="despatches",
+                        event="despatch_auto_void_exception",
+                        message=f"Error anulando guía previa {prev_gre.despatch_number}: {exc}",
+                        user_id=current_user.id,
+                        company_id=company.id,
+                        document_number=prev_gre.despatch_number,
+                        context={"previous_despatch_id": prev_gre.id, "error": repr(exc)},
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"No se pudo anular la guía anterior en Haniafacs: {exc}",
+                    )
+                if void_res.get("error"):
+                    log_intern(
+                        level="WARNING" if void_res.get("status_code", 502) < 500 else "ERROR",
+                        channel="despatches",
+                        event="despatch_auto_void_failed",
+                        message=f"Fallo al anular guía previa {prev_gre.despatch_number}: {void_res.get('message')}",
+                        user_id=current_user.id,
+                        company_id=company.id,
+                        document_number=prev_gre.despatch_number,
+                        status_code=void_res.get("status_code"),
+                        context={"previous_despatch_id": prev_gre.id, "response": void_res},
+                    )
+                    raise_haniafacs_error(void_res)
+                remote_void_status = map_status(
+                    ((void_res.get("data") or {}).get("status")) or "voided"
+                )
+                prev_gre.status = remote_void_status
+                prev_gre.void_reason = void_reason
+                if remote_void_status == "voided":
+                    prev_gre.voided_at = now_peru()
+                db.commit()
+            else:
+                if prev_gre.status == "accepted":
+                    raise HTTPException(
+                        status_code=422,
+                        detail="No se puede anular automáticamente una guía aceptada sin ID en el facturador.",
+                    )
+                log_intern(
+                    level="INFO",
+                    channel="despatches",
+                    event="despatch_auto_void_local",
+                    message=f"Guía previa {prev_gre.despatch_number} anulada localmente (sin ID en facturador).",
+                    user_id=current_user.id,
+                    company_id=company.id,
+                    document_number=prev_gre.despatch_number,
+                    context={"previous_despatch_id": prev_gre.id, "prev_status": prev_gre.status},
+                )
+                prev_gre.status = "voided"
+                prev_gre.void_reason = void_reason
+                prev_gre.voided_at = now_peru()
+                db.commit()
 
     series = payload.series.strip().upper()
 
@@ -168,28 +243,38 @@ async def create_despatch(
         c_mtc = str(payload.carrier.get("mtc") or "").strip().upper() or None
         if c_ruc and c_name:
             try:
-                existing_carrier = (
-                    db.query(Carrier).filter(Carrier.ruc == c_ruc).first()
-                )
-                if existing_carrier:
-                    existing_carrier.name = c_name
-                    if c_mtc:
-                        existing_carrier.mtc_registration = c_mtc
-                    existing_carrier.is_active = True
-                    existing_carrier.deleted_at = None
-                    existing_carrier.updated_at = now_peru()
-                else:
-                    db.add(
-                        Carrier(
-                            ruc=c_ruc,
-                            name=c_name,
-                            mtc_registration=c_mtc,
-                            is_default=(c_ruc == "10458976053"),
-                            is_active=True,
-                        )
+                with db.begin_nested():
+                    existing_carrier = (
+                        db.query(Carrier).filter(Carrier.ruc == c_ruc).first()
                     )
-            except Exception:
-                pass
+                    if existing_carrier:
+                        existing_carrier.name = c_name
+                        if c_mtc:
+                            existing_carrier.mtc_registration = c_mtc
+                        existing_carrier.is_active = True
+                        existing_carrier.deleted_at = None
+                        existing_carrier.updated_at = now_peru()
+                    else:
+                        db.add(
+                            Carrier(
+                                ruc=c_ruc,
+                                name=c_name,
+                                mtc_registration=c_mtc,
+                                is_default=False,
+                                is_active=True,
+                            )
+                        )
+                    db.flush()
+            except Exception as exc:
+                logger.warning("No se pudo actualizar catálogo de transportista (%s): %s", c_ruc, exc)
+                log_intern(
+                    level="WARNING",
+                    channel="despatches",
+                    event="carrier_upsert_failed",
+                    message=f"No se pudo guardar/actualizar transportista {c_ruc}: {exc}",
+                    user_id=current_user.id,
+                    company_id=company.id,
+                )
 
     # 4.2 Guardar conductor en employees si no existe (o actualizar licencia)
     if payload.driver and payload.driver.get("doc_number"):
@@ -199,30 +284,48 @@ async def create_despatch(
         d_lic = str(payload.driver.get("license") or "").strip().upper() or None
         if d_doc and d_name:
             try:
-                existing_driver = (
-                    db.query(Employee).filter(Employee.document_number == d_doc).first()
-                )
-                if existing_driver:
-                    if d_lic and existing_driver.license_number != d_lic:
-                        existing_driver.license_number = d_lic
-                    existing_driver.is_active = True
-                    existing_driver.deleted_at = None
-                else:
-                    parts = d_name.split()
-                    first_name = parts[0] if parts else d_name
-                    last_name = " ".join(parts[1:]) if len(parts) > 1 else first_name
-                    db.add(
-                        Employee(
-                            document_type=d_type,
-                            document_number=d_doc,
-                            first_name=first_name[:100],
-                            last_name=last_name[:100],
-                            license_number=d_lic,
-                            is_active=True,
-                        )
+                with db.begin_nested():
+                    existing_driver = (
+                        db.query(Employee).filter(Employee.document_number == d_doc).first()
                     )
-            except Exception:
-                pass
+                    if existing_driver:
+                        if d_lic and existing_driver.license_number != d_lic:
+                            existing_driver.license_number = d_lic
+                        existing_driver.is_active = True
+                        existing_driver.deleted_at = None
+                    else:
+                        parts = d_name.split()
+                        first_name = parts[0] if parts else d_name
+                        last_name = " ".join(parts[1:]) if len(parts) > 1 else first_name
+                        db.add(
+                            Employee(
+                                document_type=d_type,
+                                document_number=d_doc,
+                                first_name=first_name[:100],
+                                last_name=last_name[:100],
+                                license_number=d_lic,
+                                is_active=True,
+                            )
+                        )
+                    db.flush()
+            except Exception as exc:
+                logger.warning("No se pudo actualizar catálogo de conductor (%s): %s", d_doc, exc)
+                log_intern(
+                    level="WARNING",
+                    channel="despatches",
+                    event="driver_upsert_failed",
+                    message=f"No se pudo guardar/actualizar conductor {d_doc}: {exc}",
+                    user_id=current_user.id,
+                    company_id=company.id,
+                )
+
+    # 4.3 Guardar columnas nativas GRE-31 / establishment_code en BD
+    establishment_code = (
+        (payload.establishment_code or company.establishment_code or "0000")
+        .strip()[:4]
+        .zfill(4)
+    )
+    carrier_to_save = dict(payload.carrier) if payload.carrier else None
 
     now_pe = now_peru()
     new_gre = Despatch(
@@ -230,21 +333,27 @@ async def create_despatch(
         is_test_mode=payload.is_test_mode,
         type_code=payload.type_code,
         series=series,
+        establishment_code=establishment_code,
         correlative=correlative,
-        issue_date=payload.issue_date,
+        issue_date=parse_iso_date(payload.issue_date),
         issue_time=payload.issue_time or now_pe.strftime("%H:%M:%S"),
-        transfer_date=payload.transfer_date,
-        delivery_date=payload.delivery_date,
-        transport_mode=payload.transport_mode,
-        transfer_reason=payload.transfer_reason,
+        transfer_date=parse_iso_date(payload.transfer_date),
+        delivery_date=parse_iso_date(payload.delivery_date),
+        transport_mode=payload.transport_mode if payload.transport_mode is not None else "",
+        transfer_reason=payload.transfer_reason if payload.transfer_reason is not None else "",
         transfer_description=payload.transfer_description,
         total_weight=payload.total_weight,
         weight_unit=payload.weight_unit,
         packages_count=payload.packages_count,
         recipient=payload.recipient,
+        shipper=payload.shipper,
+        freight_payer=payload.freight_payer,
+        subcontractor=payload.subcontractor,
+        indicators=payload.indicators,
         origin=payload.origin,
         destination=payload.destination,
-        carrier=payload.carrier,
+        carrier=carrier_to_save,
+        mtc=payload.mtc,
         driver=payload.driver,
         vehicle=vehicle_dict,
         vehicle_certificate=vehicle_cert,
@@ -287,19 +396,11 @@ async def create_despatch(
         created_items.append(gre_item)
     new_gre.items = created_items
 
-    # Actualizar correlativo de la serie
+    # Actualizar correlativo de la serie (en la misma transacción aún sin commit)
     if series_record:
         series_record.correlative_current = max(
             series_record.correlative_current, correlative
         )
-
-    # 5. Enviar a Haniafacs API (con enlace inmediato al PDF)
-    try:
-        haniafacs_company_id = await resolve_haniafacs_company_id(
-            db, company, payload.is_test_mode
-        )
-    except HaniafacsLinkError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
 
     haniafacs_rel_docs = None
     if payload.related_documents:
@@ -315,11 +416,12 @@ async def create_despatch(
                 rd_item["type_code"] = rd_item["document_type"]
             haniafacs_rel_docs.append(rd_item)
 
-    haniafacs_payload = {
+    haniafacs_payload: Dict[str, Any] = {
         "company_id": haniafacs_company_id,
         "external_id": str(new_gre.id),
         "is_test": payload.is_test_mode,
         "type_code": payload.type_code,
+        "establishment_code": establishment_code,
         "series": series,
         "correlative": correlative,
         "issue_date": str(payload.issue_date),
@@ -343,6 +445,11 @@ async def create_despatch(
         "carrier": payload.carrier,
         "driver": payload.driver,
         "vehicle": vehicle_dict,
+        "shipper": payload.shipper,
+        "freight_payer": payload.freight_payer,
+        "subcontractor": payload.subcontractor,
+        "indicators": payload.indicators,
+        "mtc": payload.mtc,
         "items": [
             {
                 "internal_code": it.internal_code,
@@ -354,44 +461,65 @@ async def create_despatch(
         ],
     }
 
+    # 5. Enviar a Haniafacs API; si falla, revertir la transacción completa antes de responder
     result = await haniafacs_client.send_despatch(haniafacs_payload)
     if result.get("error"):
-        err_code = result.get("status_code", 502)
-        new_gre.status = "error" if err_code >= 500 else "rejected"
-        new_gre.sunat_description = result.get(
-            "message", "Error al procesar GRE en Haniafacs API"
+        desp_num = new_gre.despatch_number
+        db.rollback()
+        log_intern(
+            level="ERROR" if result.get("status_code", 502) >= 500 else "WARNING",
+            channel="despatches",
+            event="despatch_send_failed",
+            message=f"Fallo emitiendo guía {desp_num} en Haniafacs: {result.get('message')}",
+            user_id=current_user.id,
+            company_id=company.id,
+            document_number=desp_num,
+            status_code=result.get("status_code"),
+            context={"response": result},
         )
-        db.commit()
         raise_haniafacs_error(result)
 
-    desp_data = result.get("data", {})
+    desp_data = result.get("data", {}) or {}
     haniafacs_id = desp_data.get("id")
     if haniafacs_id:
         new_gre.facturador_despatch_id = str(haniafacs_id)
-        links = desp_data.get("links", {})
+        links = desp_data.get("links", {}) or {}
         fallback_urls = file_urls("despatches", str(haniafacs_id))
-        raw_pdf = links.get("pdf") or fallback_urls["pdf_url"]
-        raw_xml = links.get("xml") or fallback_urls["xml_url"]
-        raw_cdr = links.get("cdr") or fallback_urls["cdr_url"]
-        new_gre.pdf_url = raw_pdf.replace("hhttp://", "http://")
-        new_gre.xml_url = raw_xml.replace("hhttp://", "http://")
-        new_gre.cdr_url = raw_cdr.replace("hhttp://", "http://")
+        new_gre.pdf_url = clean_file_url(links.get("pdf") or fallback_urls["pdf_url"])
+        new_gre.xml_url = clean_file_url(links.get("xml") or fallback_urls["xml_url"])
+        new_gre.cdr_url = clean_file_url(links.get("cdr") or fallback_urls["cdr_url"])
 
-    if new_gre.status == "pending":
-        haniafacs_status = desp_data.get("status", "pending")
-        new_gre.status = map_status(haniafacs_status)
-        if new_gre.status == "accepted":
-            new_gre.sunat_code = "0"
-            new_gre.sunat_description = desp_data.get(
-                "sunat_description", "Guía aceptada por SUNAT"
-            )
-        else:
-            new_gre.sunat_code = "0"
-            new_gre.sunat_description = (
-                "Guía emitida y encolada para procesamiento en Haniafacs."
-            )
+    haniafacs_status = desp_data.get("status", "pending")
+    new_gre.status = map_status(haniafacs_status)
+    sunat_info = desp_data.get("sunat") or {}
+    raw_sunat_code = desp_data.get("sunat_code") or sunat_info.get("code")
+    raw_sunat_desc = desp_data.get("sunat_description") or sunat_info.get("description")
+    if new_gre.status == "accepted":
+        new_gre.sunat_code = str(raw_sunat_code) if raw_sunat_code is not None else "0"
+        new_gre.sunat_description = raw_sunat_desc or "Guía aceptada por SUNAT"
+    else:
+        new_gre.sunat_code = str(raw_sunat_code) if raw_sunat_code is not None else None
+        new_gre.sunat_description = raw_sunat_desc or (
+            "Guía emitida y encolada para procesamiento en Haniafacs."
+        )
 
     db.commit()
+    db.refresh(new_gre)
+    log_intern(
+        level="INFO",
+        channel="despatches",
+        event="despatch_created",
+        message=f"Guía {new_gre.despatch_number} emitida con estado {new_gre.status}",
+        user_id=current_user.id,
+        company_id=company.id,
+        document_number=new_gre.despatch_number,
+        context={
+            "despatch_id": new_gre.id,
+            "type_code": new_gre.type_code,
+            "facturador_despatch_id": new_gre.facturador_despatch_id,
+            "status": new_gre.status,
+        },
+    )
     return new_gre
 
 
@@ -406,37 +534,10 @@ async def sync_despatch_status(
     if not gre:
         raise HTTPException(status_code=404, detail="Guía de remisión no encontrada")
 
-    if not gre.facturador_despatch_id:
-        return gre
-
-    res = await haniafacs_client.get_despatch(gre.facturador_despatch_id)
-    if res.get("error"):
-        raise HTTPException(
-            status_code=502,
-            detail=res.get("message", "No se pudo consultar el estado en Haniafacs"),
-        )
-
-    data = res.get("data", {})
-    if data:
-        haniafacs_status = data.get("status")
-        if haniafacs_status:
-            gre.status = map_status(haniafacs_status)
-        sunat_info = data.get("sunat") or {}
-        if sunat_info.get("code"):
-            gre.sunat_code = str(sunat_info["code"])
-        if sunat_info.get("description"):
-            gre.sunat_description = sunat_info["description"]
-        if sunat_info.get("notes"):
-            gre.sunat_notes = sunat_info["notes"]
-        links = data.get("links") or {}
-        if links.get("pdf"):
-            gre.pdf_url = links["pdf"]
-        if links.get("xml"):
-            gre.xml_url = links["xml"]
-        if links.get("cdr"):
-            gre.cdr_url = links["cdr"]
-        db.commit()
-        db.refresh(gre)
+    try:
+        await sync_despatch_status_from_facturador(db, gre, raise_on_error=True)
+    except FacturadorSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
     return gre
 
@@ -454,17 +555,76 @@ async def void_despatch(
 
     if gre.status == "voided":
         raise HTTPException(status_code=400, detail="La guía ya se encuentra anulada")
-
-    if gre.facturador_despatch_id:
-        result = await haniafacs_client.void_despatch(
-            gre.facturador_despatch_id, payload.reason
+    if gre.status == "void_pending":
+        raise HTTPException(
+            status_code=400, detail="La guía ya tiene una solicitud de anulación en proceso"
         )
-        if result.get("error"):
-            raise_haniafacs_error(result)
 
-    gre.status = "voided"
-    gre.void_reason = payload.reason
-    gre.voided_at = now_peru()
+    if not gre.facturador_despatch_id:
+        if gre.status == "accepted":
+            raise HTTPException(
+                status_code=422,
+                detail="No se puede anular localmente una guía aceptada sin ID en el facturador.",
+            )
+        logger.info(
+            "Anulando localmente guía %s (id=%s, estado=%s) sin ID en facturador.",
+            gre.despatch_number,
+            gre.id,
+            gre.status,
+        )
+        gre.status = "voided"
+        gre.void_reason = payload.reason
+        gre.voided_at = now_peru()
+        db.commit()
+        db.refresh(gre)
+        log_intern(
+            level="INFO",
+            channel="despatches",
+            event="despatch_voided_local",
+            message=f"Guía {gre.despatch_number} anulada localmente (sin ID en facturador).",
+            user_id=current_user.id,
+            company_id=gre.company_id,
+            document_number=gre.despatch_number,
+            context={"despatch_id": gre.id, "reason": payload.reason},
+        )
+        return gre
+
+    result = await haniafacs_client.void_despatch(
+        gre.facturador_despatch_id, payload.reason
+    )
+    if result.get("error"):
+        log_intern(
+            level="WARNING" if result.get("status_code", 502) < 500 else "ERROR",
+            channel="despatches",
+            event="despatch_void_failed",
+            message=f"Fallo anulando guía {gre.despatch_number}: {result.get('message')}",
+            user_id=current_user.id,
+            company_id=gre.company_id,
+            document_number=gre.despatch_number,
+            status_code=result.get("status_code"),
+            context={"despatch_id": gre.id, "response": result},
+        )
+        raise_haniafacs_error(result)
+
+    remote_status = (((result.get("data") or {}).get("status")) or "voided").lower()
+    if remote_status in ("void_pending", "processing", "pending"):
+        gre.status = "void_pending"
+        gre.void_reason = payload.reason
+    else:
+        gre.status = "voided"
+        gre.void_reason = payload.reason
+        gre.voided_at = now_peru()
+
     db.commit()
     db.refresh(gre)
+    log_intern(
+        level="INFO",
+        channel="despatches",
+        event="despatch_void_requested" if gre.status == "void_pending" else "despatch_voided",
+        message=f"Guía {gre.despatch_number} marcada como {gre.status}",
+        user_id=current_user.id,
+        company_id=gre.company_id,
+        document_number=gre.despatch_number,
+        context={"despatch_id": gre.id, "reason": payload.reason, "status": gre.status},
+    )
     return gre

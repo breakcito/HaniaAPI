@@ -29,6 +29,7 @@ class Despatch(Base):
     # 09 = Guía Remitente, 31 = Guía Transportista
     type_code = Column(String(2), default="09", nullable=False, index=True)
     series = Column(String(4), nullable=False, index=True)
+    establishment_code = Column(String(4), nullable=True)
     correlative = Column(Integer, nullable=False, index=True)
 
     issue_date = Column(Date, default=date.today, nullable=False, index=True)
@@ -50,6 +51,10 @@ class Despatch(Base):
     recipient = Column(
         JSON, nullable=False
     )  # {doc_type, doc_number, name, address, email}
+    shipper = Column(JSON, nullable=True)
+    freight_payer = Column(String(30), nullable=True)
+    subcontractor = Column(JSON, nullable=True)
+    indicators = Column(JSON, nullable=True)
 
     # Puntos de partida y llegada
     origin = Column(JSON, nullable=False)  # {ubigeo, address}
@@ -57,6 +62,7 @@ class Despatch(Base):
 
     # Transporte público
     carrier = Column(JSON, nullable=True)  # {doc_type, doc_number, name, mtc}
+    mtc = Column(String(50), nullable=True)
 
     # Transporte privado
     driver = Column(JSON, nullable=True)  # {doc_type, doc_number, name, license}

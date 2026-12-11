@@ -13,7 +13,7 @@ class AppliedAdvance(Base):
     advance_series = Column(String(10), nullable=False)
     advance_correlative = Column(String(20), nullable=False)
     advance_issue_date = Column(Date, nullable=True)
-    amount = Column(Numeric(14, 2), default=0.00, nullable=False)
+    amount = Column(Numeric(18, 6), default=0.000000, nullable=False)
     description = Column(String(255), nullable=True)
     is_reversed = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=now_peru, nullable=False)
