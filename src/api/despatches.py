@@ -443,6 +443,7 @@ async def create_despatch(
         "origin": payload.origin,
         "destination": payload.destination,
         "carrier": payload.carrier,
+        "supplier": payload.supplier,
         "driver": payload.driver,
         "vehicle": vehicle_dict,
         "shipper": payload.shipper,

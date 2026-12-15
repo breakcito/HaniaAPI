@@ -54,6 +54,7 @@ class DespatchCreate(BaseModel):
 
     # Transporte público (GRE 09)
     carrier: Optional[Dict[str, Any]] = None  # {doc_type, doc_number, name, mtc}
+    supplier: Optional[Dict[str, Any]] = None  # Proveedor en motivo Compra (02): {doc_type, doc_number, name}
 
     # Transporte privado / conductor y vehículo (GRE 09 y GRE 31)
     driver: Optional[Dict[str, Any]] = None  # {doc_type, doc_number, name, license}
