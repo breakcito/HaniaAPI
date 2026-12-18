@@ -239,6 +239,18 @@ class FacturadorClient:
         """Alias para query_exchange_rate."""
         return await self.query_exchange_rate(date=date, source=source)
 
+    async def lookup_received_invoice(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Consulta y descarga el XML de un comprobante recibido en SUNAT mediante el facturador."""
+        return await self.request(
+            "POST", "services/received-invoice", json_data=payload, timeout=80.0
+        )
+
+    async def parse_invoice_xml(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Parsea un XML UBL de factura/boleta/nota mediante el facturador."""
+        return await self.request(
+            "POST", "services/parse-invoice-xml", json_data=payload, timeout=30.0
+        )
+
     # ==========================================
     # Gestión de Empresas (Tenants) en Facturador
     # ==========================================
