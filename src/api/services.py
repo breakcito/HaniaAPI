@@ -137,18 +137,22 @@ async def lookup_received_invoice(
             detail="La serie y el correlativo son obligatorios",
         )
 
-    try:
-        haniafacs_company_id = await resolve_haniafacs_company_id(db, company, False)
-    except HaniafacsLinkError as exc:
-        log_intern(
-            level="WARNING",
-            channel="services",
-            event="received_invoice_company_link_error",
-            message=str(exc),
-            user_id=current_user.id,
-            company_id=company.id,
-        )
-        raise HTTPException(status_code=400, detail=str(exc))
+    used_cached_link = bool(company.facturador_company_id)
+    if used_cached_link:
+        haniafacs_company_id = str(company.facturador_company_id).strip()
+    else:
+        try:
+            haniafacs_company_id = await resolve_haniafacs_company_id(db, company, False)
+        except HaniafacsLinkError as exc:
+            log_intern(
+                level="WARNING",
+                channel="services",
+                event="received_invoice_company_link_error",
+                message=str(exc),
+                user_id=current_user.id,
+                company_id=company.id,
+            )
+            raise HTTPException(status_code=400, detail=str(exc))
 
     type_code = (payload.type_code or "01").strip()
     strategy = (payload.strategy or "auto").strip()
@@ -170,6 +174,23 @@ async def lookup_received_invoice(
         upstream_payload["issue_date"] = payload.issue_date.strip()
 
     result = await haniafacs_client.lookup_received_invoice(upstream_payload)
+    if used_cached_link and result.get("error") and result.get("status_code") == 404:
+        raw_data = result.get("raw") if isinstance(result.get("raw"), dict) else {}
+        err_code = str(raw_data.get("error_code") or "").lower()
+        err_msg = str(result.get("message") or "").lower()
+        if err_code != "not_found" and (
+            err_code == "company_not_found"
+            or "empresa" in err_msg
+            or "company" in err_msg
+        ):
+            try:
+                resolved_id = await resolve_haniafacs_company_id(db, company, False)
+            except HaniafacsLinkError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            if resolved_id != haniafacs_company_id:
+                haniafacs_company_id = resolved_id
+                upstream_payload["company_id"] = resolved_id
+                result = await haniafacs_client.lookup_received_invoice(upstream_payload)
     if result.get("error"):
         raw_status = result.get("status_code")
         upstream_status = (
